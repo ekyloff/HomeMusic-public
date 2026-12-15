@@ -1,4 +1,4 @@
-# Build context: embedder/ (see docker-compose.yml). PyTorch wheels bring their own CUDA 12.8 libraries;
+# Build context: embedder/ (see docker-compose.yml). PyTorch wheels bring their own CUDA 12.4 libraries;
 # the driver comes from the host (Docker Desktop + WSL2, `deploy.resources.reservations.devices`).
 FROM python:3.12-slim-bookworm
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \

@@ -14,10 +14,10 @@ dependencies = [
 [project.optional-dependencies]
 # The real model. Tests run without it (a fake model); the image installs it.
 gpu = [
-    "torch==2.11.0",
-    "torchaudio==2.11.0",
+    "torch==2.6.0",
+    "torchaudio==2.6.0",
     # pulled in by x-clip; must be the build paired with torch (the PyPI one fails with "torchvision::nms does not exist")
-    "torchvision==0.26.0",
+    "torchvision==0.21.0",
     "muq==0.1.0",
     "transformers>=4.46,<5",
     "faster-whisper>=1.1.0",
@@ -43,15 +43,15 @@ dev = [
 # the image is Linux; no need to resolve Windows/macOS wheels of torch
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
-# PyTorch with CUDA 12.8: the first build with Blackwell (sm_120, RTX 50xx) kernels.
+# PyTorch with CUDA 12.4: supports Pascal (sm_61, GTX 1080 Ti) through Ada/Hopper.
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
-torchaudio = { index = "pytorch-cu128" }
-torchvision = { index = "pytorch-cu128" }
+torch = { index = "pytorch-cu124" }
+torchaudio = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
 explicit = true
 
 [tool.pytest.ini_options]

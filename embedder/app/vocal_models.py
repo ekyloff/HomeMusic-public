@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .models import cuda_supports_fp16
+
 log = logging.getLogger("embedder.vocal.models")
 
 ROFORMER_SR = 44100
@@ -77,9 +79,11 @@ def separate_vocals_roformer(stereo: np.ndarray, model, chunk_size: int, device:
     """Batched BS-RoFormer vocal separation with reflect border padding, linear crossfade, and CUDA fp16 autocast."""
     torch = importlib.import_module("torch")
 
+    use_fp16 = device == "cuda" and cuda_supports_fp16()
     orig_n = stereo.shape[1]
-    step = max(1, chunk_size // ROFORMER_OVERLAP)
     fade_size = max(1, chunk_size // 10)
+    # On Pascal (no Tensor Cores / fp32), overlap=1 (~10% crossfade) halves BS-RoFormer windows (~2x speedup).
+    step = max(1, chunk_size // ROFORMER_OVERLAP) if (use_fp16 or device != "cuda") else max(1, chunk_size - fade_size)
     border = chunk_size - step
 
     if orig_n > 2 * border and border > 0:
@@ -113,10 +117,10 @@ def separate_vocals_roformer(stereo: np.ndarray, model, chunk_size: int, device:
         windows.append((pos, seg_len, chunk_arr.astype(np.float32, copy=False)))
         pos += step
 
-    batch_size = ROFORMER_BATCH_CUDA if device == "cuda" else 1
+    batch_size = (ROFORMER_BATCH_CUDA if use_fp16 else 1) if device == "cuda" else 1
     amp_ctx = (
         torch.autocast(device_type="cuda", dtype=torch.float16)
-        if device == "cuda"
+        if use_fp16
         else contextlib.nullcontext()
     )
     with torch.inference_mode():
@@ -142,6 +146,9 @@ def separate_vocals_roformer(stereo: np.ndarray, model, chunk_size: int, device:
     mono = out / np.maximum(weight, 1e-6)
     if border > 0:
         mono = mono[border : border + orig_n]
+    if device == "cuda":
+        # BS-RoFormer leaves ~4.6 GB of cached intermediate buffers in PyTorch's allocator; release them before Whisper.
+        torch.cuda.empty_cache()
     return mono[:orig_n]
 
 
@@ -151,7 +158,8 @@ def load_mms_fa(models_dir: Path, device: str):
     transformers = importlib.import_module("transformers")
     ta_pipes = importlib.import_module("torchaudio.pipelines")
 
-    dtype = torch.float16 if device == "cuda" else torch.float32
+    use_fp16 = device == "cuda" and cuda_supports_fp16()
+    dtype = torch.float16 if use_fp16 else torch.float32
     cache_dir = str(models_dir / "hf")
     model = transformers.AutoModelForCTC.from_pretrained(
         MMS_REPO,
@@ -188,9 +196,10 @@ def force_align_mms(
 
     chunk_samples = MMS_CHUNK_S * MMS_SR
     emissions: list[object] = []
+    use_fp16 = device == "cuda" and cuda_supports_fp16()
     amp_ctx = (
         torch.autocast(device_type="cuda", dtype=torch.float16)
-        if device == "cuda"
+        if use_fp16
         else contextlib.nullcontext()
     )
     with torch.inference_mode():
@@ -205,6 +214,8 @@ def force_align_mms(
             with amp_ctx:
                 logits = mms_model(wav).logits
             emissions.append(torch.log_softmax(logits[0].float(), dim=-1).cpu())
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
     if not emissions:
         return None

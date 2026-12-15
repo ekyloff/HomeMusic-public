@@ -26,7 +26,7 @@ import numpy as np
 
 from .audio import AudioError, _run
 from .config import Settings
-from .models import GpuBusy, _drop_page_cache, ensure_gpu_idle, gpu_status, own_gpu_mb, pick_device
+from .models import GpuBusy, _drop_page_cache, cuda_supports_fp16, ensure_gpu_idle, gpu_status, own_gpu_mb, pick_device
 from .vocal_align import (
     WHISPER_SR,
     AlignmentOut,
@@ -219,19 +219,20 @@ class VocalEngine:
         fw = importlib.import_module("faster_whisper")
 
         device = pick_device(self.s)
-        compute_type = "float16" if device == "cuda" else "int8"
+        whisper_model_name = self.s.whisper_model or WHISPER_MODEL
+        compute_type = "float16" if device == "cuda" and cuda_supports_fp16() else "int8"
         st_before_all = gpu_status() if device == "cuda" else None
         if st_before_all is not None:
             self._baseline_other_mb = max(0, st_before_all.used_mb - own_gpu_mb())
         log.info(
             "loading BS-RoFormer (%s) + faster-whisper (%s, %s) + MMS_FA on %s",
-            ROFORMER_MODEL, WHISPER_MODEL, compute_type, device,
+            ROFORMER_MODEL, whisper_model_name, compute_type, device,
         )
         roformer, chunk_size = load_roformer(self.s.models_dir, device)
         mms_bundle = load_mms_fa(self.s.models_dir, device)
         st_before_ct2 = gpu_status() if device == "cuda" else None
         whisper_model = fw.WhisperModel(
-            WHISPER_MODEL,
+            whisper_model_name,
             device=device,
             compute_type=compute_type,
             cpu_threads=self.s.cpu_threads,
@@ -258,7 +259,7 @@ class VocalEngine:
 
     def _transcribe_sync(self, vocal_16k: np.ndarray, asr, language: str | None) -> tuple[list[WordStamp], str | None]:
         lang_arg = language if language in ("ru", "en", "ja", "uk", "ko", "zh", "de", "fr", "es", "it") else None
-        batch_size = WHISPER_BATCH_CUDA if self._device == "cuda" else 4
+        batch_size = (WHISPER_BATCH_CUDA if cuda_supports_fp16() else 4) if self._device == "cuda" else 4
         segments, info = asr.transcribe(
             vocal_16k,
             batch_size=batch_size,

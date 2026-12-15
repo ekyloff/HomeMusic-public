@@ -96,6 +96,19 @@ def gpu_free_mb() -> int | None:
     return st.free_mb if st is not None else None
 
 
+def cuda_supports_fp16() -> bool:
+    """True on Volta (sm_70) and newer GPUs with Tensor Cores; Pascal (sm_61, e.g. GTX 1080 Ti) runs faster and
+    cleaner in fp32 (and CTranslate2 int8) than emulated fp16."""
+    try:
+        torch = importlib.import_module("torch")
+        if torch.cuda.is_available():
+            major, _ = torch.cuda.get_device_capability(0)
+            return major >= 7
+    except (ImportError, RuntimeError):
+        pass
+    return False
+
+
 def own_gpu_mb() -> int:
     """VRAM reserved by this Python process on CUDA (MB), or 0 if CUDA is unused."""
     try:
@@ -252,8 +265,9 @@ class MuQMuLan:
             torch.set_num_threads(settings.cpu_threads)
         self.name = settings.model_repo
         self.clip_batch = settings.clip_batch
-        # autocast dtype of the audio tower, None — plain fp32
-        self.amp = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(settings.precision) if self.device == "cuda" else None
+        # autocast dtype of the audio tower, None — plain fp32 (Pascal sm_61 stays on fp32 without Tensor Cores)
+        use_amp = self.device == "cuda" and (settings.precision != "fp16" or cuda_supports_fp16())
+        self.amp = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(settings.precision) if use_amp else None
         try:
             self.model = load_muq_mulan(settings.model_repo, str(settings.models_dir / "hf"), self.device)
         except BaseException:

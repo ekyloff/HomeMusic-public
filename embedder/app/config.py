@@ -21,6 +21,7 @@ class Settings:
     # muq-mulan | fake (tests, a machine without a GPU)
     model: str = field(default_factory=lambda: _env("EMBEDDER_MODEL", "muq-mulan"))
     model_repo: str = field(default_factory=lambda: _env("EMBEDDER_MODEL_REPO", "OpenMuQ/MuQ-MuLan-large"))
+    whisper_model: str = field(default_factory=lambda: _env("EMBEDDER_WHISPER_MODEL", "large-v3"))
     # cuda | cpu | auto: the GPU when it has min_free_gpu_mb free at load time, else the model waits for the card
     # (an error in /healthz, the worker retries every retry_s); CPU only when set — ~6 GB of RAM, 50× slower
     device: str = field(default_factory=lambda: _env("EMBEDDER_DEVICE", "auto"))

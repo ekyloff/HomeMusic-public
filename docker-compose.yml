@@ -186,6 +186,9 @@ services:
       - "8090"
     environment:
       EMBEDDER_TOKEN: ${EMBEDDER_TOKEN:-}
+      EMBEDDER_IDLE_UNLOAD_S: ${EMBEDDER_IDLE_UNLOAD_S:-120}
+      EMBEDDER_MAX_GPU_UTIL: ${EMBEDDER_MAX_GPU_UTIL:-65}
+      EMBEDDER_WHISPER_MODEL: ${EMBEDDER_WHISPER_MODEL:-large-v3}
       DATA_DIR: /data
       MODELS_DIR: /models
       HF_HOME: /models/hf
