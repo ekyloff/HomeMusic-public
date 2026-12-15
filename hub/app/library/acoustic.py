@@ -29,6 +29,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
+from app import host_guard
 from app.db import session_scope
 from app.identity.recordings import SAME_AUDIO, SIMILAR_AUDIO
 from app.library.layout import library_abs
@@ -549,10 +550,11 @@ async def refresh() -> list[list[int]]:
 async def loop() -> None:
     """The worker compares the new files now and then, so a page's request finds the groups ready."""
     while True:
-        try:
-            await refresh()
-        except Exception:
-            log.exception("doubles: the pass failed")
+        if not host_guard.paused():
+            try:
+                await refresh()
+            except Exception:
+                log.exception("doubles: the pass failed")
         await asyncio.sleep(600)
 
 

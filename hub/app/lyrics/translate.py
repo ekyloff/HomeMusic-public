@@ -14,6 +14,7 @@ import unicodedata
 
 import openai
 
+from app.ai import gpu_arbiter
 from app.ai import llm as ai_llm
 from app.errors import ExternalError
 
@@ -228,16 +229,17 @@ async def llm(lines: list[str], target: str, *, artist: str = "", title: str = "
             extra: dict[str, object] | None = {"reasoning_effort": "none", "temperature": 0.25} if local else None
 
             async def _call(system_prompt: str, user_prompt: str, want: int, max_tokens: int) -> list[str] | None:
-                resp = await client._client.chat.completions.create(
-                    model=client.model,
-                    extra_body=extra,
-                    **ai_llm.completion_limit(client.base_url, max_tokens),
-                    response_format={"type": "json_object"},
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                )
+                async with gpu_arbiter.for_ollama(client.base_url, client.model):
+                    resp = await client._client.chat.completions.create(
+                        model=client.model,
+                        extra_body=extra,
+                        **ai_llm.completion_limit(client.base_url, max_tokens),
+                        response_format={"type": "json_object"},
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    )
                 got = (ai_llm.extract_json_object(resp.choices[0].message.content or "") or {}).get("lines")
                 if _same_shape(got, want) and all(x.strip() for x in got):
                     return [re.sub(r"^\d+\.\s*", "", x).strip() for x in got]
@@ -279,16 +281,17 @@ async def llm(lines: list[str], target: str, *, artist: str = "", title: str = "
                     if got is not None:
                         return await _fix_missed(batch, got)
                 if count == 1:
-                    resp = await client._client.chat.completions.create(
-                        model=client.model,
-                        extra_body=extra,
-                        **ai_llm.completion_limit(client.base_url, 600),
-                        response_format={"type": "json_object"},
-                        messages=[
-                            {"role": "system", "content": SYSTEM.format(language=language)},
-                            {"role": "user", "content": user},
-                        ],
-                    )
+                    async with gpu_arbiter.for_ollama(client.base_url, client.model):
+                        resp = await client._client.chat.completions.create(
+                            model=client.model,
+                            extra_body=extra,
+                            **ai_llm.completion_limit(client.base_url, 600),
+                            response_format={"type": "json_object"},
+                            messages=[
+                                {"role": "system", "content": SYSTEM.format(language=language)},
+                                {"role": "user", "content": user},
+                            ],
+                        )
                     raw = (ai_llm.extract_json_object(resp.choices[0].message.content or "") or {}).get("lines")
                     if isinstance(raw, list) and _same_shape(raw, 1):
                         return [re.sub(r"^\d+\.\s*", "", raw[0]).strip() or batch[0]]

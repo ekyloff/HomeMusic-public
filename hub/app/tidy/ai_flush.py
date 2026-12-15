@@ -12,6 +12,8 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import host_guard
+from app.ai import gpu_arbiter
 from app.db import session_scope
 from app.events import bus
 from app.models.base import utcnow
@@ -276,31 +278,46 @@ async def flush_task(
 
 async def flush_all(*, force: bool = False, run_id: int | None = None) -> int:
     """Drain all ready tasks from `tidy_ai_queue` and apply autopilot where trusted."""
-    if not ai.available():
+    if not ai.available() or host_guard.paused():
         return 0
     async with session_scope() as s:
-        tasks = list(await s.scalars(select(TidyAiQueue.task).distinct()))
+        now = utcnow()
+        rows = (await s.execute(
+            select(TidyAiQueue.task, func.count(TidyAiQueue.asked_key), func.min(TidyAiQueue.created_at))
+            .group_by(TidyAiQueue.task)
+        )).all()
+    tasks = [
+        task
+        for task, cnt, oldest in rows
+        if cnt > 0 and (
+            force
+            or cnt >= ai_queue.FLUSH_MIN_BATCH
+            or (oldest is not None and (now - oldest) >= timedelta(seconds=ai_queue.FLUSH_MAX_AGE_S))
+        )
+    ]
     if not tasks:
         return 0
     total_offered = 0
     touched_areas: set[str] = set()
-    for task in tasks:
-        while True:
-            async with session_scope() as s:
-                budget = await ai.Budget.of_month(s)
-                if not budget.left:
-                    break
-                before_cnt = int(await s.scalar(
-                    select(func.count(TidyAiQueue.asked_key)).where(TidyAiQueue.task == task)
-                ) or 0)
-                n, areas_hit = await flush_task(s, budget, task, force=force)
-                total_offered += n
-                touched_areas |= areas_hit
-                after_cnt = int(await s.scalar(
-                    select(func.count(TidyAiQueue.asked_key)).where(TidyAiQueue.task == task)
-                ) or 0)
-                if not force or after_cnt == 0 or after_cnt >= before_cnt:
-                    break
+    async with gpu_arbiter.prefer_ollama():
+        for task in tasks:
+            while True:
+                host_guard.check()
+                async with session_scope() as s:
+                    budget = await ai.Budget.of_month(s)
+                    if not budget.left:
+                        break
+                    before_cnt = int(await s.scalar(
+                        select(func.count(TidyAiQueue.asked_key)).where(TidyAiQueue.task == task)
+                    ) or 0)
+                    n, areas_hit = await flush_task(s, budget, task, force=force)
+                    total_offered += n
+                    touched_areas |= areas_hit
+                    after_cnt = int(await s.scalar(
+                        select(func.count(TidyAiQueue.asked_key)).where(TidyAiQueue.task == task)
+                    ) or 0)
+                    if not force or after_cnt == 0 or after_cnt >= before_cnt:
+                        break
     if total_offered and touched_areas:
         await autopilot.apply(run_id, areas=touched_areas)
         bus.broadcast("tidy", {"kind": "checked"})
@@ -312,7 +329,10 @@ async def loop() -> None:
     await asyncio.sleep(45)
     while True:
         try:
-            await flush_all(force=False)
+            if not host_guard.paused():
+                await flush_all(force=False)
+        except host_guard.HostPaused:
+            pass
         except (OSError, RuntimeError, ValueError, SQLAlchemyError):
             log.exception("tidy ai_flush loop failed")
         await asyncio.sleep(60)

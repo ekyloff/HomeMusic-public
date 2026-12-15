@@ -24,7 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app import activity, background_policy, relay
+from app import activity, background_policy, host_guard, relay
 from app.ai import llm as ai_llm
 from app.config import get_settings
 from app.db import session_scope
@@ -72,6 +72,9 @@ _wake_event: asyncio.Event | None = None
 def wake() -> None:
     if _wake_event is not None:
         _wake_event.set()
+
+
+host_guard.on_resume(wake)
 
 
 def request_wake() -> None:
@@ -226,6 +229,10 @@ async def check_gpu_ready(base_url: str, model: str) -> tuple[LiveState | None, 
     """
     if not ai_llm.is_local(base_url):
         return None, None
+
+    if host_guard.paused():
+        await _unload_if_ours(base_url, model, reason="host PC active")
+        return "paused_gpu", "ПК занят — фоновый перевод на паузе"
 
     has_model = await ai_llm.ollama_has_model(base_url, model)
     if has_model is None:
@@ -394,12 +401,14 @@ async def translate_one(track_id: int, target: str, *, is_upgrade: bool) -> bool
         track = await s.get(Track, track_id)
         if track is None:
             return False
-        res = await translations.get(
-            s,
-            track,
-            target,
-            force=True,
-            provider="llm" if is_upgrade else None,
+        res = await host_guard.run_interruptible(
+            translations.get(
+                s,
+                track,
+                target,
+                force=True,
+                provider="llm" if is_upgrade else None,
+            )
         )
         return res.status == "ready"
 
@@ -596,6 +605,9 @@ async def loop() -> None:
                     delay = 20 if activity.listening() else 8
                 else:
                     delay = 15
+            except host_guard.HostPaused:
+                await set_live("paused_gpu", note="ПК занят — фоновый перевод на паузе")
+                delay = 60
             except translate.TranslateError as e:
                 log.info("bg_translate: track %s failed (%s), cooling down", track_id, e)
                 _failed_until[(track_id, target)] = utcnow() + timedelta(hours=6)

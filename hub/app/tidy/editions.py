@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import listen
+from app import host_guard, listen
 from app.catalog import clean_editions, corrections, release_consolidation, release_matches, release_records
 from app.catalog.cache import drop_artist_pages
 from app.catalog.models import CatalogAlbum
@@ -41,6 +41,7 @@ async def affected_ids(s: AsyncSession, changes: ReleaseChanges) -> set[int]:
 
 @handler(JOB)
 async def check_refresh(job: Job) -> None:
+    host_guard.check()
     artist_id = job.payload_json["artist_id"]
     async with session_scope() as s:
         await lock_check_queue(s, artist_id)

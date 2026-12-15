@@ -1,0 +1,12 @@
+{
+  "idle_minutes": 5,
+  "poll_seconds": 15,
+  "heartbeat_seconds": 45,
+  "ttl_seconds": 120,
+  "unload_on_active": true,
+  "reclaim_on_active": true,
+  "reclaim_on_gaming": true,
+  "reclaim_bytes": "3G",
+  "extra_game_processes": [],
+  "ignore_processes": []
+}

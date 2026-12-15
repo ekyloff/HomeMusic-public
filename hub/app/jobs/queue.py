@@ -25,7 +25,7 @@ from sqlalchemy import event, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import activity, relay
+from app import activity, host_guard, relay
 from app.config import get_settings
 from app.db import session_scope
 from app.errors import ServiceError
@@ -39,6 +39,7 @@ log = logging.getLogger(__name__)
 Handler = Callable[[Job], Awaitable[None]]
 _handlers: dict[str, Handler] = {}
 _wakeup = asyncio.Event()
+host_guard.on_resume(_wakeup.set)
 
 PRIORITY_IMPORT = -10
 RECOVERY_INTERVAL_S = 5
@@ -144,6 +145,7 @@ def background_slots() -> int:
 
 
 _IMPORT_KINDS = "('import_resolve', 'import_playlists')"
+_TIDY_KINDS = "('tidy_scan', 'tidy_recording', 'tidy_discography', 'tidy_lyric_sources', 'tidy_spotify_isrc')"
 _IMPORT_NOT_PAUSED = (
     "NOT EXISTS (SELECT 1 FROM imports WHERE imports.id = (jobs.payload_json ->> 'import_id')::integer "
     "AND imports.status='paused')"
@@ -169,6 +171,7 @@ _GENERAL_CLAIMABLE = (
     "AND (r.kind='tidy_lyric_sources' OR (jobs.kind='tidy_lyric_sources' AND r.kind='tidy_scan')))) "
     f"AND (kind NOT IN ('import_fetch', 'import_finish') OR {_IMPORT_NOT_PAUSED}) "
     f"AND (kind <> 'download_item' OR priority >= 0 OR {_DOWNLOAD_NOT_PAUSED}) "
+    f"AND (:tidy_ok OR kind NOT IN {_TIDY_KINDS}) "
     "AND (priority >= 0 OR "
     f"(SELECT COUNT(*) FROM jobs WHERE status='running' AND priority < 0 AND kind NOT IN {_IMPORT_KINDS}) < :bg)"
 )
@@ -208,7 +211,7 @@ async def _claim(worker_id: str, *, imports: bool = False) -> Job | None:
                     "UPDATE jobs SET status='running', locked_by=:w, locked_at=:now, attempts=attempts+1, updated_at=:now "
                     f"WHERE id = ({_FAIR_PICK.format(claimable=claimable)}) RETURNING id"
                 ),
-                {"w": worker_id, "now": now, "bg": background_slots()},
+                {"w": worker_id, "now": now, "bg": background_slots(), "tidy_ok": not host_guard.paused()},
             )
         ).first()
         if row is None:
@@ -216,7 +219,14 @@ async def _claim(worker_id: str, *, imports: bool = False) -> Job | None:
         return await s.get(Job, row[0])
 
 
-async def _finish(job_id: int, *, ok: bool, error: str | None = None, retry_in: float | None = None) -> None:
+async def _finish(
+    job_id: int,
+    *,
+    ok: bool,
+    error: str | None = None,
+    retry_in: float | None = None,
+    count_attempt: bool = True,
+) -> None:
     async with session_scope() as s:
         job = await s.get(Job, job_id)
         if job is None:
@@ -230,6 +240,8 @@ async def _finish(job_id: int, *, ok: bool, error: str | None = None, retry_in: 
             job.status = "queued"
             job.run_after = utcnow() + timedelta(seconds=retry_in)
             job.last_error = error
+            if not count_attempt and job.attempts > 0:
+                job.attempts -= 1
         else:
             job.status = "failed"
             job.last_error = error
@@ -239,7 +251,10 @@ async def _next_wakeup_in(*, imports: bool = False) -> float:
     claimable = _IMPORT_CLAIMABLE if imports else _GENERAL_CLAIMABLE
     async with session_scope() as s:
         row = (
-            await s.execute(text(f"SELECT MIN(run_after) FROM jobs WHERE {claimable}"), {"bg": background_slots()})
+            await s.execute(
+                text(f"SELECT MIN(run_after) FROM jobs WHERE {claimable}"),
+                {"bg": background_slots(), "tidy_ok": not host_guard.paused()},
+            )
         ).first()
     if not row or row[0] is None:
         return 30.0
@@ -252,6 +267,7 @@ class _Result:
     ok: bool = False
     error: str | None = None
     retry_in: float | None = None
+    count_attempt: bool = True
     failure: Exception | None = None
 
 
@@ -268,6 +284,8 @@ async def _execute(job: Job) -> _Result:
     set_purpose(f"job {job.kind}")  # the journal of outside requests says what they were for
     try:
         await fn(job)
+    except host_guard.HostPaused as e:
+        return _Result(error=str(e), retry_in=30.0, count_attempt=False)
     except RetryLater as e:
         return _Result(error=str(e), retry_in=e.delay_s)
     except PermanentError as e:
@@ -309,7 +327,13 @@ async def _save_result(job: Job, result: _Result) -> None:
             log.exception("retry hook for job %s crashed", job.id)
     for attempt in range(3):
         try:
-            await _finish(job.id, ok=result.ok, error=result.error, retry_in=result.retry_in)
+            await _finish(
+                job.id,
+                ok=result.ok,
+                error=result.error,
+                retry_in=result.retry_in,
+                count_attempt=result.count_attempt,
+            )
             break
         except OperationalError as exc:
             if attempt == 2 or not _retryable_write(exc):

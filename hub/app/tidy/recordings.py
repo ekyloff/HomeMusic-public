@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 
+from app import host_guard
 from app.db import session_scope
 from app.events import bus
 from app.jobs.queue import handler
@@ -137,6 +138,7 @@ async def run(*, track_id: int | None = None, run_id: int | None = None) -> Resu
     on = {area for area, level in trust.levels.items() if level != "off"}
 
     async def step(key: str) -> None:  # the whole library's look-through: how far it has got
+        host_guard.check()
         if scope is None:
             await progress.step(key)
 

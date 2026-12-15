@@ -8,7 +8,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
@@ -16,7 +16,7 @@ from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import background_policy, now_playing
+from app import background_policy, host_guard, now_playing
 from app.api.schemas.common import OkOut
 from app.api.schemas.health import HealthOut, HealthProvidersOut, HitmozHealthOut
 from app.auth import COOKIE, admin_user, current_user
@@ -270,4 +270,60 @@ async def tray_summary(
         background_policy=_bg_policy_out(pol),
         web_build=web_build(get_settings().static_dir),
         now_playing=TrayNowPlayingOut(**live) if live else None,
+    )
+
+
+def _require_host_guard(request: Request) -> None:
+    ok = host_guard.token_valid(request.headers.get("authorization"))
+    if ok is None:
+        raise HTTPException(404, "Not Found")
+    if not ok:
+        raise HTTPException(401, "Нужен токен host-guard")
+
+
+class HostStateIn(Schema):
+    state: host_guard.HostMode
+    unload_ai: bool = False
+    reason: str = Field(default="", max_length=120)
+    ttl_s: float = Field(default=120.0, ge=5.0, le=600.0)
+
+
+class HostStateOut(Schema):
+    ok: bool = True
+    paused: bool
+    state: Literal["idle", "active", "gaming"]
+    reason: str = ""
+    remaining_s: float = 0.0
+    ollama_loaded: list[str] = Field(default_factory=list)
+    unloaded: list[str] = Field(default_factory=list)
+
+
+@router.get("/api/system/host-state", response_model=HostStateOut, include_in_schema=False,
+            dependencies=[Depends(_require_host_guard)])
+async def get_host_state() -> HostStateOut:
+    snap = host_guard.snapshot()
+    return HostStateOut(
+        paused=snap.paused,
+        state=snap.state,
+        reason=snap.reason,
+        remaining_s=snap.remaining_s,
+        ollama_loaded=await host_guard.loaded_models(),
+    )
+
+
+@router.post("/api/system/host-state", response_model=HostStateOut, include_in_schema=False,
+             dependencies=[Depends(_require_host_guard)])
+async def set_host_state(body: HostStateIn, s: AsyncSession = Depends(get_session, scope="function")) -> HostStateOut:
+    unloaded = await host_guard.update(
+        s, state=body.state, ttl_s=body.ttl_s, reason=body.reason, unload_ai=body.unload_ai,
+    )
+    await s.commit()
+    snap = host_guard.snapshot()
+    return HostStateOut(
+        paused=snap.paused,
+        state=snap.state,
+        reason=snap.reason,
+        remaining_s=snap.remaining_s,
+        ollama_loaded=await host_guard.loaded_models(),
+        unloaded=unloaded,
     )

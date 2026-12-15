@@ -21,6 +21,7 @@ from .db import Store
 from .features import extract_features
 from .geometry import MAX_DIM, Geometry, facet_cosines, facets, fit_axes, nearest, project
 from .geometry import similarity as similarity_v2
+from .memory import cgroup_stats, reclaim_memory
 from .models import Model, gpu_status, load_model
 from .search import Index, _center, score
 from .vocal import VocalEngine, analyze_bytes
@@ -420,8 +421,10 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
             # idle — not in memory (loaded on the next job), loading, ready, error
             "state": e.state,
             "loaded": e.model is not None,
+            "engine_busy": e.busy.locked(),
             "vocal_loaded": v.is_loaded,
             "vocal_busy": v.lock.locked(),
+            "paused_s": round(max(v.paused_s, e.paused_s), 1),
             "device": e.model.device if e.model else None,
             "dim": e.model.dim if e.model else None,
             "error": e.error,
@@ -433,6 +436,77 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
                 else None
             ),
         }
+
+    async def _release_models(st) -> None:
+        """Free VRAM and RAM for the host guard or GPU arbiter: vocal + MuQ-MuLan, then heap trim + page cache."""
+        try:
+            await st.vocal.unload()
+            await st.engine.unload()
+        except Exception:  # a failed release must not break the guard's call
+            logging.getLogger("embedder").exception("admin unload failed")
+        finally:
+            await asyncio.to_thread(reclaim_memory, "2G")
+
+    @app.get("/admin/memory", dependencies=[Depends(auth)])
+    async def admin_memory(st=Depends(state)):
+        """What this container holds right now: Windows sees all of it as `vmmem` under WSL2."""
+        return {
+            "cgroup": cgroup_stats(),
+            "vocal_loaded": st.vocal.is_loaded,
+            "vocal_busy": st.vocal.lock.locked(),
+            "vocal_paused_s": round(st.vocal.paused_s, 1),
+            "engine_loaded": st.engine.model is not None,
+            "engine_busy": st.engine.busy.locked(),
+            "engine_state": st.engine.state,
+            "engine_paused_s": round(st.engine.paused_s, 1),
+        }
+
+    @app.post("/admin/unload", dependencies=[Depends(auth)])
+    async def admin_unload(st=Depends(state), pause_s: float = 120.0, wait: float = 0.0):
+        """Optionally hold model loading for `pause_s` seconds and free what is loaded now (`wait` — seconds to wait).
+
+        `pause_s=0` performs a one-shot unload without setting a host pause (used by the hub GPU arbiter before
+        loading Ollama). Heartbeat calls when already unloaded only extend the pause deadline at near-zero cost.
+        """
+        loaded = {
+            "vocal_loaded": st.vocal.is_loaded,
+            "vocal_busy": st.vocal.lock.locked(),
+            "engine_loaded": st.engine.model is not None,
+            "engine_busy": st.engine.busy.locked(),
+        }
+        if pause_s > 0:
+            st.vocal.pause(pause_s)
+            st.engine.pause(pause_s)
+        need_release = (
+            loaded["vocal_loaded"]
+            or loaded["vocal_busy"]
+            or loaded["engine_loaded"]
+            or loaded["engine_busy"]
+            or wait > 0
+        )
+        released = True
+        if need_release:
+            prev = getattr(st, "last_release", None)
+            task = prev if (prev is not None and not prev.done()) else asyncio.create_task(_release_models(st))
+            st.last_release = task  # keep a reference: a task nobody holds may be collected mid-flight
+            if wait > 0:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=wait)
+            released = task.done()
+        return {
+            **loaded,
+            "paused_s": round(max(st.vocal.paused_s, st.engine.paused_s), 1),
+            "released": released,
+            **cgroup_stats(),
+        }
+
+    @app.post("/admin/resume", dependencies=[Depends(auth)])
+    async def admin_resume(st=Depends(state)):
+        """The PC is idle again: let the next job load models without waiting out `pause_s`."""
+        st.vocal.resume()
+        st.engine.resume()
+        st.worker.wake.set()
+        return {"paused_s": 0.0, **cgroup_stats()}
 
     @app.post("/embed", response_model=EmbedOut, dependencies=[Depends(auth)])
     async def embed(body: EmbedIn, st=Depends(state)):

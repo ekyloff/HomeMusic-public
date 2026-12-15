@@ -27,7 +27,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import activity, audit, background_policy, listen, relay, vocal
+from app import activity, audit, background_policy, host_guard, listen, relay, vocal
+from app.ai import gpu_arbiter
 from app.config import get_settings
 from app.db import session_scope
 from app.errors import EXTERNAL_ERRORS
@@ -347,6 +348,8 @@ async def check_track_proposal(
     clean_found: tuple[Candidate, probe.ProbeInfo, float | None] | None = None
 
     for cand in candidates:
+        if host_guard.paused() or gpu_arbiter.ollama_preferred():
+            break
         provider = svc.providers.get(cand.provider)
         if provider is None:
             continue
@@ -621,7 +624,7 @@ async def reconcile_cached_clean(
 
 async def process_batch(limit: int = MAX_TRACKS_PER_BATCH) -> int:
     """Reconcile already-cached clean candidates first, then process up to `limit` open `censored_audio` proposals."""
-    if not embedder.configured():
+    if not embedder.configured() or host_guard.paused() or gpu_arbiter.ollama_preferred():
         return 0
     async with session_scope() as s:
         if (await autopilot.trust(s)).of("censored_audio") == "off":
@@ -648,6 +651,8 @@ async def process_batch(limit: int = MAX_TRACKS_PER_BATCH) -> int:
     async with embedder.EmbedderClient() as client:
         total += await reconcile_cached_clean(limit=max(limit * 2, 4), client=client)
         for pid in rows:
+            if host_guard.paused() or gpu_arbiter.ollama_preferred():
+                break
             n_checked, _ = await check_track_proposal(int(pid), client=client)
             total += n_checked
     return total
@@ -670,6 +675,10 @@ def request_wake() -> None:
 @relay.on("uncensor_wake")
 def _on_uncensor_wake(_msg: dict[str, object]) -> None:
     wake()
+
+
+host_guard.on_resume(wake)
+gpu_arbiter.on_ollama_done(wake)
 
 
 async def _sleep_or_wake(seconds: float) -> None:
@@ -695,15 +704,20 @@ async def loop() -> None:
             continue
         delay = 600
         try:
+            if host_guard.paused() or gpu_arbiter.ollama_preferred():
+                await _sleep_or_wake(30)
+                continue
             n = await process_batch(limit=1)
             down_logged = False
-            if n > 0:
+            if n > 0 and not host_guard.paused():
                 delay = 180 if activity.listening() else 60
+            elif host_guard.paused():
+                delay = 60
         except embedder.EmbedderDown as e:
             if not down_logged:
                 log.info("uncensor: embedder unavailable (%s); will retry later", e)
                 down_logged = True
-            delay = 300
+            delay = 60 if host_guard.paused() else 300
         except (OSError, RuntimeError, ValueError, SQLAlchemyError):
             log.exception("uncensor loop failed")
             delay = 300

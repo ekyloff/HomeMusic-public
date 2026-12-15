@@ -41,6 +41,7 @@ eval/results/
 design-review/after/
 design-review/shots/
 *.log
+*.log.*
 
 
 # Legacy local agent scratchpads kept out of the public repository (AGENTS.md and .agents/skills/ ARE tracked)

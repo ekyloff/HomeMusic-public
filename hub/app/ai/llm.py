@@ -22,6 +22,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from app import checks
+from app.ai import gpu_arbiter
 from app.config import Settings, get_settings
 from app.errors import EXTERNAL_ERRORS, ExternalError
 from app.outbound import RoutingTransport
@@ -333,11 +334,19 @@ class LLMClient:
         return got
 
     async def _request(self, **kwargs: Any) -> Any:
-        extra_body = {"usage": {"include": True}} if is_openrouter(self.base_url) else None
+        extra_body: dict[str, Any] = {}
+        if is_openrouter(self.base_url):
+            extra_body["usage"] = {"include": True}
+        effort = self.settings.llm_reasoning_effort.strip()
+        if effort:
+            extra_body["reasoning_effort"] = effort
         try:
             # no `temperature`: the newer models refuse it (HTTP 400), and the answers are held to a tool's or a
             # schema's shape anyway
-            return await self._client.chat.completions.create(model=self.model, extra_body=extra_body, **kwargs)
+            async with gpu_arbiter.for_ollama(self.base_url, self.model):
+                return await self._client.chat.completions.create(
+                    model=self.model, extra_body=extra_body or None, **kwargs
+                )
         except (openai.BadRequestError, openai.NotFoundError, openai.UnprocessableEntityError) as e:
             # typical answers of servers that do not implement tools / json_schema
             raise _ModeUnsupported(f"HTTP {e.status_code}: {_short(e)}") from e

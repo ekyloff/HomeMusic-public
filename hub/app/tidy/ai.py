@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import tag_taxonomy
+from app import host_guard, tag_taxonomy
 from app.ai.llm import LLMClient, LLMError, LLMUsage, configured
 from app.config import get_settings
 from app.models.accounts import AiUsage
@@ -298,20 +298,28 @@ async def ask(s: AsyncSession, budget: Budget, task: str, questions: list[dict[s
     todo = await unasked(s, task, questions)
     if not todo or not available():
         return []
+    host_guard.check()
     out: list[dict[str, Any]] = []
     batch_size = int(_TASKS[task].get("batch") or BATCH)
     async with LLMClient() as client:
         for start in range(0, len(todo), batch_size):
+            host_guard.check()
             if not budget.left:
                 log.info("tidy: the AI allowance of the month is spent (%.4f of %.2f)", budget.spent, budget.limit)
                 break
             batch = todo[start:start + batch_size]
             ids = {q["id"] for q in batch}
             try:
-                got, usage = await client.call_tool(
-                    system=_SYSTEM, user_content=_TASKS[task]["prompt"] + "\n\nItems:\n" + json.dumps(batch, ensure_ascii=False),
-                    tool_name="answer", tool_description="The items where something has to be done",
-                    parameters=_schema(task), max_tokens=4000)
+                got, usage = await host_guard.run_interruptible(
+                    client.call_tool(
+                        system=_SYSTEM,
+                        user_content=_TASKS[task]["prompt"] + "\n\nItems:\n" + json.dumps(batch, ensure_ascii=False),
+                        tool_name="answer",
+                        tool_description="The items where something has to be done",
+                        parameters=_schema(task),
+                        max_tokens=4000,
+                    )
+                )
             except LLMError as e:
                 log.info("tidy: %s: the AI failed: %s", task, e)
                 break

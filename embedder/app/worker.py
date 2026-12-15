@@ -15,6 +15,7 @@ import numpy as np
 from . import audio
 from .config import Settings
 from .db import Item, Store
+from .memory import trim_heap
 from .models import GpuBusy, Model, ensure_gpu_idle
 
 log = logging.getLogger("embedder.worker")
@@ -47,12 +48,33 @@ class Engine:
         # serializes model calls: the worker's batches and /text share one model
         self.busy = asyncio.Lock()
         self._before_load = before_load
+        # set by `POST /admin/unload`: nothing loads until it expires (the host guard pauses us when PC is in use)
+        self._paused_until = 0.0
+
+    def paused(self) -> bool:
+        return time.monotonic() < self._paused_until
+
+    @property
+    def paused_s(self) -> float:
+        return max(0.0, self._paused_until - time.monotonic())
+
+    def pause(self, seconds: float = 120.0) -> None:
+        """Hold off loading for `seconds`: the owner is at the PC, so the card and the RAM stay free."""
+        if seconds > 0:
+            self._paused_until = max(self._paused_until, time.monotonic() + float(seconds))
+
+    def resume(self) -> None:
+        self._paused_until = 0.0
 
     async def ensure(self) -> Model:
         self.last_used = time.monotonic()
+        if self.paused():
+            raise GpuBusy(f"model paused by host for another {self.paused_s:.0f}s")
         if self.model:
             return self.model
         async with self._lock:
+            if self.paused():
+                raise GpuBusy(f"model paused by host for another {self.paused_s:.0f}s")
             if self.model:
                 return self.model
             if self._before_load is not None:
@@ -82,6 +104,7 @@ class Engine:
                 def _drop() -> None:
                     model.close()
                     gc.collect()
+                    trim_heap()  # glibc keeps the arenas after gc.collect: hand the free pages back to the VM
 
                 await asyncio.to_thread(_drop)
                 self.state = "idle"
@@ -216,6 +239,13 @@ class Worker:
         pending: asyncio.Task | None = None
         while True:
             try:
+                if self.engine.paused():
+                    # the host guard paused us (the owner is at the PC): keep the queue, load nothing
+                    self.wake.clear()
+                    if self.engine.paused():
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(self.wake.wait(), min(max(self.s.poll_s, 5.0), 30.0))
+                    continue
                 if pending is None:
                     if not self.store.pending():
                         await self._idle()

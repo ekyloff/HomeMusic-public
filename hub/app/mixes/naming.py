@@ -10,6 +10,7 @@ from typing import Any
 
 import openai
 
+from app import host_guard
 from app.ai import llm
 from app.db import session_scope
 from app.errors import EXTERNAL_ERRORS
@@ -56,6 +57,9 @@ async def name_mix(user_id: int, songs: list[Cand], local: datetime, stats: dict
     title, desc = fallback_name(local, songs)
     if not llm.configured():
         return title, desc
+    if host_guard.paused():
+        log.info("mix name: host busy (%s) — using template name", host_guard.snapshot().state)
+        return title, desc
     counts: dict[str, int] = {}
     for c in songs:
         counts[c.track.artist] = counts.get(c.track.artist, 0) + 1
@@ -72,6 +76,9 @@ async def name_mix(user_id: int, songs: list[Cand], local: datetime, stats: dict
     prompt = (f"День: {WEEKDAYS[local.weekday()]}, время: {time_of_day(local.hour)}.\n"
               f"Исполнители: {', '.join(top)}.\nТеги Last.fm: {', '.join(tags) or 'нет'}.\n"
               f"Знакомых песен {fam}, новых {len(songs) - fam}.")
+    if host_guard.paused():
+        log.info("mix name: host became busy (%s) — using template name", host_guard.snapshot().state)
+        return title, desc
     try:
         async with llm.LLMClient() as client:
             usage = llm.LLMUsage()

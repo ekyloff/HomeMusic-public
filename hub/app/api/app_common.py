@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import checks, db, outbound, relay, staging
+from app import checks, db, host_guard, outbound, relay, staging
 from app.catalog import namesakes
 from app.config import Settings, get_settings
 from app.etag import ETagMiddleware
@@ -68,6 +68,8 @@ async def start_common(s: Settings, *, sweeping: bool) -> None:
     checks.start()
     svc.start()
     await namesakes.load()
+    async with db.session_scope() as guard_s:
+        await host_guard.load(guard_s)
 
 
 async def stop_common() -> None:

@@ -15,6 +15,7 @@ import logging
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from app import host_guard
 from app.db import session_scope
 from app.errors import EXTERNAL_ERRORS
 from app.events import bus
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 
 @handler(JOB)
 async def read(job: Job) -> None:
+    host_guard.check()
     ids = list(job.payload_json.get("track_ids") or [])
     now, rest = ids[:BATCH], ids[BATCH:]
     if rest:  # the rest waits in the queue, where the next look-through adds to it
@@ -41,6 +43,10 @@ async def read(job: Job) -> None:
     batch_ids = set(now)
     if not batch_ids:
         return
+    if host_guard.paused():
+        async with session_scope() as s:
+            await request(s, batch_ids)
+        return
     try:
         async with session_scope() as s:
             budget = await ai.Budget.of_month(s) if ai.available() else None
@@ -48,6 +54,10 @@ async def read(job: Job) -> None:
             await scan_lyrics.find_lyrics(s, budget, batch_ids, pause_s=PAUSE_S)
             await scan_lyrics.find_uncensored(s, budget, batch_ids, pause_s=PAUSE_S)
         await autopilot.apply(None, areas={"lyrics"}, track_ids=batch_ids)
+    except host_guard.HostPaused:
+        async with session_scope() as s:
+            await request(s, batch_ids)
+        return
     except (*EXTERNAL_ERRORS, SQLAlchemyError, ValueError) as e:  # a source away: the next look-through queues it again
         log.info("tidy: the lyrics sources batch (%s tracks) not read: %r", len(batch_ids), e)
     bus.broadcast("tidy", {"kind": "checked"})

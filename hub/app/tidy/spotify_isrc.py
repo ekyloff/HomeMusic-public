@@ -9,6 +9,7 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import host_guard
 from app.catalog import corrections, release_links, spotify_session
 from app.catalog.cache import cache_set_many
 from app.catalog.spotify import ID
@@ -72,6 +73,7 @@ async def _recheck(affected: dict[int, set[int]]) -> None:
 
 @handler(JOB)
 async def check(job: Job) -> None:
+    host_guard.check()
     async with session_scope() as s:
         if (await autopilot.trust(s)).levels[areas.ALBUM_ATTACHMENTS] == "off":
             return

@@ -26,6 +26,7 @@ import numpy as np
 
 from .audio import AudioError, _run
 from .config import Settings
+from .memory import reclaim_memory, trim_heap
 from .models import GpuBusy, _drop_page_cache, cuda_supports_fp16, ensure_gpu_idle, gpu_status, own_gpu_mb, pick_device
 from .vocal_align import (
     WHISPER_SR,
@@ -72,6 +73,7 @@ WHISPER_MODEL = "turbo"  # faster-whisper large-v3-turbo (CTranslate2)
 VOCAL_RATIO_INSTRUMENTAL = 0.04
 UTIL_CHECK_INTERVAL_S = 25.0
 UTIL_SETTLE_S = 1.8
+PERIODIC_TRIM_EVERY = 15
 
 _HALLUCINATION_RE = re.compile(
     r"(?:субтитр\w*\s+(?:с?делал|создавал|подготовил|добавил)\w*|редактор\s+субтитр\w*|dimatorzok"
@@ -170,10 +172,27 @@ class VocalEngine:
         self._baseline_other_mb: int | None = None
         self._ct2_vram_mb = 0
         self._ct2_calibrated = False
+        self._tracks_since_trim = 0
+        # set by `POST /admin/unload`: blocks loading new vocal models until it expires or `/admin/resume`
+        self._paused_until = 0.0
 
     @property
     def is_loaded(self) -> bool:
         return self._roformer is not None or self._whisper is not None or self._mms_bundle is not None
+
+    def paused(self) -> bool:
+        return time.monotonic() < self._paused_until
+
+    @property
+    def paused_s(self) -> float:
+        return max(0.0, self._paused_until - time.monotonic())
+
+    def pause(self, seconds: float = 120.0) -> None:
+        if seconds > 0:
+            self._paused_until = max(self._paused_until, time.monotonic() + float(seconds))
+
+    def resume(self) -> None:
+        self._paused_until = 0.0
 
     def close(self) -> None:
         if (
@@ -188,27 +207,42 @@ class VocalEngine:
             self._whisper_model = None
             self._ct2_vram_mb = 0
             self._ct2_calibrated = False
+            self._tracks_since_trim = 0
             self._baseline_other_mb = None
             gc.collect()
             if self._device == "cuda":
                 torch = importlib.import_module("torch")
                 torch.cuda.empty_cache()
+            trim_heap()
             self._device = None
             log.info("vocal models unloaded")
 
+    def _maybe_periodic_trim(self) -> bool:
+        """Periodically reclaim freed Python/glibc heap during long uninterrupted runs without unloading models."""
+        self._tracks_since_trim += 1
+        if self._tracks_since_trim < PERIODIC_TRIM_EVERY:
+            return False
+        self._tracks_since_trim = 0
+        gc.collect()
+        trim_heap()
+        return True
+
     async def unload(self) -> None:
-        if not self.is_loaded:
+        if not self.is_loaded and not self.lock.locked():
             return
         async with self.lock:
             if self.is_loaded:
                 await asyncio.to_thread(self.close)
+                await asyncio.to_thread(reclaim_memory, "1G")
 
     async def maybe_unload(self) -> None:
-        if self.is_loaded and self.s.idle_unload_s > 0 and time.monotonic() - self._last_used > self.s.idle_unload_s:
-            if not self.lock.locked():
-                await self.unload()
+        idle = self.s.idle_unload_s > 0 and time.monotonic() - self._last_used > self.s.idle_unload_s
+        if self.is_loaded and (idle or self.paused()) and not self.lock.locked():
+            await self.unload()
 
     def _ensure_loaded(self):
+        if self.paused():
+            raise GpuBusy(f"vocal models paused by host for another {self.paused_s:.0f}s")
         if (
             self._roformer is not None
             and self._whisper is not None
@@ -310,6 +344,8 @@ class VocalEngine:
 
     def _ensure_roformer(self):
         """Load only BS-RoFormer (skipping Whisper + MMS_FA) for fast windowed censorship checks."""
+        if self.paused():
+            raise GpuBusy(f"vocal models paused by host for another {self.paused_s:.0f}s")
         if self._roformer is not None and self._device is not None:
             return self._roformer, self._roformer_chunk, self._device
         device = pick_device(self.s)
@@ -319,6 +355,11 @@ class VocalEngine:
                 self._baseline_other_mb = max(0, st_before.used_mb - own_gpu_mb())
         log.info("loading BS-RoFormer (%s) on %s (windowed censor mode)", ROFORMER_MODEL, device)
         roformer, chunk_size = load_roformer(self.s.models_dir, device)
+        base = self.s.models_dir / "roformer"
+        if base.is_dir():
+            for p in base.rglob("*"):
+                if p.is_file() and p.suffix in (".safetensors", ".bin", ".pt", ".ckpt"):
+                    _drop_page_cache(str(p))
         self._roformer = roformer
         self._roformer_chunk = chunk_size
         self._device = device
@@ -342,10 +383,17 @@ class VocalEngine:
                 language=language, watch_words=watch_words, expected_duration_ms=expected_duration_ms,
                 censor_windows=censor_windows,
             )
+        if self.paused():
+            raise GpuBusy(f"vocal models paused by host for another {self.paused_s:.0f}s")
         stereo = await decode_stereo(path)
         total_ms = round(stereo.shape[1] * 1000.0 / DEMUCS_SR)
         merged_windows = _merge_censor_windows(censor_windows or [], total_ms) if censor_windows else []
         async with self.lock:
+            if self.paused():
+                if self.is_loaded:
+                    await asyncio.to_thread(self.close)
+                    await asyncio.to_thread(reclaim_memory, "1G")
+                raise GpuBusy(f"vocal models paused by host for another {self.paused_s:.0f}s")
             now = time.monotonic()
             do_util_check = not self.is_loaded or (now - self._last_util_check >= UTIL_CHECK_INTERVAL_S)
             if do_util_check and self._last_used > 0:
@@ -396,6 +444,7 @@ class VocalEngine:
                         if mix_chunks
                         else 0.0
                     )
+                    self._maybe_periodic_trim()
                     return ratio, vocal_16k
 
                 try:
@@ -450,6 +499,7 @@ class VocalEngine:
                         est_ct2 = st_now.used_mb - self._baseline_other_mb - own_gpu_mb()
                         self._ct2_vram_mb = max(self._ct2_vram_mb, min(4500, max(0, est_ct2)))
                         self._ct2_calibrated = True
+                self._maybe_periodic_trim()
                 return ratio, vocal_16k, words, lang, forced_spans, trim
 
             try:

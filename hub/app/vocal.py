@@ -25,7 +25,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import activity, audit, background_policy, relay, tags, vocal_queue
+from app import activity, audit, background_policy, host_guard, relay, tags, vocal_queue
+from app.ai import gpu_arbiter
 from app.db import session_scope
 from app.events import bus
 from app.library import versions
@@ -624,9 +625,8 @@ async def _mark_missing_file(s: AsyncSession, track_id: int, file_uid: str) -> N
 
 
 async def process_batch(limit: int = 16) -> int:
-    """Run GPU vocal analysis on up to `limit` due library tracks (plain & explicit first, then others),
-    overlapping the next track's ffmpeg decode with the GPU run of the current track."""
-    if not embedder.configured():
+    """Run GPU vocal analysis on up to `limit` due library tracks (plain & explicit first, then others)."""
+    if not embedder.configured() or host_guard.paused() or gpu_arbiter.ollama_preferred():
         return 0
     now = utcnow()
     stale = now - REFRESH
@@ -665,55 +665,44 @@ async def process_batch(limit: int = 16) -> int:
     if not reqs:
         return skipped
 
-    def _submit(client: embedder.EmbedderClient, req: VocalRequest) -> asyncio.Task[embedder.VocalAnalysis]:
-        return asyncio.create_task(
-            client.analyze_vocal(
-                req.file_path,
-                lyrics_lines=req.lines,
-                line_starts_ms=req.line_starts,
-                language=req.lang_hint,
-                watch_words=req.watch,
-                expected_duration_ms=req.expected_duration_ms,
-                censor_windows=req.censor_windows,
-            )
-        )
-
     done = 0
     async with embedder.EmbedderClient() as client:
-        inflight: asyncio.Task[embedder.VocalAnalysis] | None = _submit(client, reqs[0])
-        try:
-            for idx, req in enumerate(reqs):
-                await audio_status.set_live("working", artist=req.artist, title=req.title)
-                cur_task = inflight
-                assert cur_task is not None
-                # Start decoding the next track inside embedder while the GPU finishes the current one.
-                inflight = _submit(client, reqs[idx + 1]) if idx + 1 < len(reqs) else None
-                try:
-                    res = await cur_task
-                except embedder.EmbedderDown as e:
-                    if e.status_code == 404:
-                        log.info(
-                            "vocal: embedder reported missing file %s (track %s), skipping",
-                            req.file_path, req.track_id,
-                        )
-                        async with session_scope() as s:
-                            await _mark_missing_file(s, req.track_id, req.file_uid)
-                        skipped += 1
-                        continue
-                    raise
-                async with session_scope() as s:
-                    track = await s.get(Track, req.track_id)
-                    file = await s.get(TrackFile, req.file_id)
-                    if track is None or file is None or not file.main or file.uid != req.file_uid:
-                        continue
-                    await apply_vocal_result(s, track, file, req, res)
-                    done += 1
-        finally:
-            if inflight is not None:
-                if not inflight.done():
-                    inflight.cancel()
-                await asyncio.gather(inflight, return_exceptions=True)
-    await audio_status.set_live("idle")
+        for req in reqs:
+            if host_guard.paused() or gpu_arbiter.ollama_preferred():
+                break
+            await audio_status.set_live("working", artist=req.artist, title=req.title)
+            try:
+                res = await client.analyze_vocal(
+                    req.file_path,
+                    lyrics_lines=req.lines,
+                    line_starts_ms=req.line_starts,
+                    language=req.lang_hint,
+                    watch_words=req.watch,
+                    expected_duration_ms=req.expected_duration_ms,
+                    censor_windows=req.censor_windows,
+                )
+            except embedder.EmbedderDown as e:
+                if e.status_code == 404:
+                    log.info(
+                        "vocal: embedder reported missing file %s (track %s), skipping",
+                        req.file_path, req.track_id,
+                    )
+                    async with session_scope() as s:
+                        await _mark_missing_file(s, req.track_id, req.file_uid)
+                    skipped += 1
+                    continue
+                raise
+            async with session_scope() as s:
+                track = await s.get(Track, req.track_id)
+                file = await s.get(TrackFile, req.file_id)
+                if track is None or file is None or not file.main or file.uid != req.file_uid:
+                    continue
+                await apply_vocal_result(s, track, file, req, res)
+                done += 1
+    if host_guard.paused():
+        await audio_status.set_live("paused_gpu", note="ПК занят — анализ вокала на паузе")
+    else:
+        await audio_status.set_live("idle")
     if done:
         bus.broadcast("tidy", {"kind": "checked"})
     return done + skipped
@@ -725,6 +714,10 @@ _wake_event: asyncio.Event | None = None
 def wake() -> None:
     if _wake_event is not None:
         _wake_event.set()
+
+
+host_guard.on_resume(wake)
+gpu_arbiter.on_ollama_done(wake)
 
 
 def request_wake() -> None:
@@ -762,20 +755,33 @@ async def loop() -> None:
             continue
         delay = 600
         try:
+            if host_guard.paused():
+                await audio_status.set_live("paused_gpu", note="ПК занят — анализ вокала на паузе")
+                await _sleep_or_wake(60)
+                continue
+            if gpu_arbiter.ollama_preferred():
+                await audio_status.set_live("paused_gpu", note="Идёт «Наведение порядка» — анализ вокала ждёт GPU")
+                await _sleep_or_wake(30)
+                continue
             n = await process_batch(limit=8)
             down_logged = False
-            if n > 0:
+            if n > 0 and not host_guard.paused() and not gpu_arbiter.ollama_preferred():
                 delay = 20 if activity.listening() else 8
+            elif host_guard.paused() or gpu_arbiter.ollama_preferred():
+                delay = 30
         except embedder.EmbedderDown as e:
             msg = str(e)
-            if any(k in msg for k in ("yielding", "GPU", "waiting for the card")):
-                await audio_status.set_live("paused_gpu", note="Видеокарта занята — модели выгружены, анализ продолжится автоматически")
+            if any(k in msg for k in ("yielding", "GPU", "waiting for the card", "paused by host")):
+                await audio_status.set_live(
+                    "paused_gpu",
+                    note="ПК или видеокарта заняты — модели выгружены, анализ продолжится автоматически",
+                )
             else:
                 await audio_status.set_live("idle", note="Аудио-сервис временно недоступен")
             if not down_logged:
                 log.info("vocal: embedder unavailable (%s); will retry later", e)
                 down_logged = True
-            delay = 300
+            delay = 60 if host_guard.paused() else 300
         except (OSError, RuntimeError, ValueError, SQLAlchemyError):
             log.exception("vocal loop failed")
             await audio_status.set_live("idle")

@@ -172,6 +172,8 @@ class Settings(BaseSettings):
     # The diagnostic endpoints (`/api/diag`): a token that opens them to whoever looks into the Hub from outside —
     # its state, its logs, read-only queries of its database. Unset: there are none.
     diag_token: str = ""
+    # Bearer token for `GET/POST /api/system/host-state` (`scripts/pc-guard.ps1`); empty disables the endpoint.
+    host_guard_token: str = ""
 
     navidrome_url: str = "http://navidrome:4533"
     navidrome_music_root: PurePosixPath = PurePosixPath("/music")
@@ -215,6 +217,8 @@ class Settings(BaseSettings):
     llm_price_in: float = 0.10
     llm_price_out: float = 0.50
     llm_timeout_s: float = 90
+    # Optional reasoning effort hint for reasoning-capable local/remote models (e.g. "none" for Gemma 4 on Ollama).
+    llm_reasoning_effort: str = ""
     # Optional dedicated LLM for lyrics translation (e.g. local Ollama container `http://ollama:11434/v1` + `gemma4:12b`).
     # Empty values fall back to `llm_*` above.
     lyrics_llm_base_url: str = ""

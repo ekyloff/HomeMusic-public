@@ -9,13 +9,15 @@ Last.fm listener tags while preserving full source attribution.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import timedelta
 
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import audit, tags
+from app import audit, host_guard, tags
+from app.ai import gpu_arbiter
 from app.db import session_scope
 from app.events import bus
 from app.mixes import embedder
@@ -155,7 +157,7 @@ async def infer_batch(limit: int = BATCH_SIZE) -> int:
 
     Returns how many due tracks were processed (0 when caught up or embedder is not configured).
     """
-    if not embedder.configured():
+    if not embedder.configured() or host_guard.paused() or gpu_arbiter.ollama_preferred():
         return 0
     now = utcnow()
     due = or_(Track.moods_checked_at.is_(None), Track.moods_checked_at <= now - REFRESH)
@@ -222,13 +224,39 @@ async def infer_batch(limit: int = BATCH_SIZE) -> int:
     return len(rows)
 
 
+_wake_event: asyncio.Event | None = None
+
+
+def wake() -> None:
+    if _wake_event is not None:
+        _wake_event.set()
+
+
+host_guard.on_resume(wake)
+gpu_arbiter.on_ollama_done(wake)
+
+
+async def _sleep_or_wake(seconds: float) -> None:
+    global _wake_event
+    if _wake_event is None:
+        _wake_event = asyncio.Event()
+    _wake_event.clear()
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(_wake_event.wait(), timeout=seconds)
+
+
 async def loop() -> None:
     """Background worker loop inferring audio moods while embedder is available."""
-    await asyncio.sleep(30)
+    global _wake_event
+    _wake_event = asyncio.Event()
+    await _sleep_or_wake(30)
     down_logged = False
     while True:
         delay = 600
         try:
+            if host_guard.paused() or gpu_arbiter.ollama_preferred():
+                await _sleep_or_wake(30)
+                continue
             n = await infer_batch()
             down_logged = False
             if n >= BATCH_SIZE:
@@ -239,8 +267,8 @@ async def loop() -> None:
             if not down_logged:
                 log.info("moods: embedder unavailable (%s); will retry later", e)
                 down_logged = True
-            delay = 300
+            delay = 60 if host_guard.paused() else 300
         except (OSError, RuntimeError, ValueError, SQLAlchemyError):
             log.exception("mood inference failed")
             delay = 300
-        await asyncio.sleep(delay)
+        await _sleep_or_wake(delay)

@@ -89,13 +89,16 @@ def hub_env(db_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
 
 
 def _clear_caches() -> None:
-    from app import accounts, config, security
+    from app import accounts, config, host_guard, security
+    from app.ai import gpu_arbiter
     from app.library.navidrome import NavidromeAdmin, NavidromeHistory
     from app.mixes import playlist_recs, sources, taste_build, wave_state
     from app.providers import ytdlp_media
 
     config.get_settings.cache_clear()
     security._fernet.cache_clear()
+    host_guard.reset_for_tests()
+    gpu_arbiter.reset_for_tests()
     accounts._failures.clear()
     NavidromeAdmin.forget_token()
     from app import playlists_mirror, releases, stats

@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, FiniteFloat
 
+from app.ai import gpu_arbiter
 from app.config import get_settings
 from app.errors import ExternalError
 
@@ -223,6 +224,28 @@ class EmbedderClient:
         except (httpx.HTTPError, ValueError) as e:
             raise _http_down("/healthz", e) from e
 
+    async def admin_unload(self, pause_s: float = 120.0, *, wait: float = 0.0) -> dict[str, Any]:
+        """Ask the embedder to release loaded GPU models + RAM and optionally hold loading for `pause_s` seconds."""
+        try:
+            r = await self._client.post(
+                f"{self.base_url}/admin/unload",
+                params={"pause_s": pause_s, "wait": wait},
+                timeout=max(10.0, wait + 15.0),
+            )
+            r.raise_for_status()
+            return r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            raise _http_down("/admin/unload", e) from e
+
+    async def admin_resume(self) -> dict[str, Any]:
+        """Lift a host-guard or GPU-arbiter pause so the next job may load models immediately."""
+        try:
+            r = await self._client.post(f"{self.base_url}/admin/resume", timeout=10.0)
+            r.raise_for_status()
+            return r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            raise _http_down("/admin/resume", e) from e
+
     async def embed(self, items: list[dict[str, str]]) -> int:
         """`[{key, url|path}]` into the service's queue (known ones are skipped there). Returns how many were queued."""
         queued = 0
@@ -258,7 +281,8 @@ class EmbedderClient:
             "labels": [{"id": lid, "prompts": prompts} for lid, prompts in labels.items()],
         }
         try:
-            return ClassifyResult.model_validate(await self._post("/classify", payload))
+            async with gpu_arbiter.for_embedder("classify"):
+                return ClassifyResult.model_validate(await self._post("/classify", payload))
         except ValueError as e:
             raise EmbedderDown(f"/classify: {e!r}") from e
 
@@ -297,9 +321,10 @@ class EmbedderClient:
         if censor_windows:
             payload["censor_windows"] = censor_windows
         try:
-            r = await self._client.post(f"{self.base_url}/vocal/analyze", json=payload, timeout=180.0)
-            r.raise_for_status()
-            return VocalAnalysis.model_validate(r.json())
+            async with gpu_arbiter.for_embedder("vocal"):
+                r = await self._client.post(f"{self.base_url}/vocal/analyze", json=payload, timeout=420.0)
+                r.raise_for_status()
+                return VocalAnalysis.model_validate(r.json())
         except (httpx.HTTPError, ValueError) as e:
             raise _http_down("/vocal/analyze", e) from e
 
@@ -328,14 +353,15 @@ class EmbedderClient:
             meta["expected_duration_ms"] = expected_duration_ms
         header_val = base64.b64encode(json.dumps(meta, ensure_ascii=False).encode("utf-8")).decode("ascii")
         try:
-            r = await self._client.post(
-                f"{self.base_url}/vocal/analyze-bytes",
-                content=data,
-                headers={"Content-Type": "application/octet-stream", "X-Vocal-Meta": header_val},
-                timeout=180.0,
-            )
-            r.raise_for_status()
-            return VocalAnalysis.model_validate(r.json())
+            async with gpu_arbiter.for_embedder("vocal-bytes"):
+                r = await self._client.post(
+                    f"{self.base_url}/vocal/analyze-bytes",
+                    content=data,
+                    headers={"Content-Type": "application/octet-stream", "X-Vocal-Meta": header_val},
+                    timeout=360.0,
+                )
+                r.raise_for_status()
+                return VocalAnalysis.model_validate(r.json())
         except (httpx.HTTPError, ValueError) as e:
             raise _http_down("/vocal/analyze-bytes", e) from e
 
