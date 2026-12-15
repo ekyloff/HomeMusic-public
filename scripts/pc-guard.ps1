@@ -299,11 +299,32 @@ function Detect-HostState([hashtable]$Cfg, $ExtraSet, $LocalIgnore, [bool]$Force
     return @{ State = 'idle'; Reason = ("pc idle ({0:N0}s)" -f $idleSec); IdleSeconds = $idleSec }
 }
 
+function Resolve-WslDistro {
+    try {
+        $prevUtf8 = $env:WSL_UTF8
+        $env:WSL_UTF8 = '1'
+        try {
+            $running = @(& wsl.exe --list --running --quiet 2>$null | ForEach-Object { ($_ -replace '\0', '').Trim() } | Where-Object { $_ })
+        } finally {
+            $env:WSL_UTF8 = $prevUtf8
+        }
+        if ($running -contains 'Ubuntu') { return 'Ubuntu' }
+        if ($running -contains 'docker-desktop') { return 'docker-desktop' }
+    } catch { }
+    return 'Ubuntu'
+}
+
 function Stop-OllamaLocal([string]$ModelName) {
     $model = if ($ModelName) { $ModelName } else { 'gemma4-12b-uncensored:latest' }
+    $distro = Resolve-WslDistro
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = 'docker'
-    $psi.Arguments = "exec homemusic_ollama ollama stop $model"
+    if ($distro -eq 'Ubuntu') {
+        $psi.FileName = 'wsl.exe'
+        $psi.Arguments = "-d Ubuntu -- docker exec homemusic_ollama ollama stop $model"
+    } else {
+        $psi.FileName = 'docker'
+        $psi.Arguments = "exec homemusic_ollama ollama stop $model"
+    }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
@@ -340,17 +361,18 @@ function Start-WslReclaim([string]$Amount) {
         $script:ReclaimProc.Dispose()
         $script:ReclaimProc = $null
     }
-    $cmd = "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo $Amount swappiness=0 > /sys/fs/cgroup/memory.reclaim 2>/dev/null || true"
+    $distro = Resolve-WslDistro
+    $cmd = "sync 2>/dev/null || true; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo $Amount swappiness=0 > /sys/fs/cgroup/memory.reclaim 2>/dev/null || true"
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = 'wsl.exe'
-    $psi.Arguments = '-d docker-desktop -u root -- sh -c "{0}"' -f $cmd
+    $psi.Arguments = '-d {0} -u root -- sh -c "{1}"' -f $distro, $cmd
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     try {
         $script:ReclaimProc = [System.Diagnostics.Process]::Start($psi)
         $script:ReclaimStartedAt = Get-Date
-        Write-Log ("wsl reclaim started ({0}, pid {1})" -f $Amount, $script:ReclaimProc.Id)
+        Write-Log ("wsl reclaim started ({0}, {1}, pid {2})" -f $distro, $Amount, $script:ReclaimProc.Id)
         return $true
     } catch {
         $script:ReclaimProc = $null
@@ -431,7 +453,12 @@ if ($Install) {
         Write-Host 'Добавлен HOST_GUARD_TOKEN в .env — перезапускаю hub и hub-worker...'
         Push-Location $Root
         try {
-            & docker compose up -d hub hub-worker | Out-Null
+            if ((Resolve-WslDistro) -eq 'Ubuntu') {
+                $wslRoot = (& wsl.exe -d Ubuntu -- wslpath -a $Root).Trim()
+                & wsl.exe -d Ubuntu -- bash -lc "cd '$wslRoot' && docker compose up -d hub hub-worker" | Out-Null
+            } else {
+                & docker compose up -d hub hub-worker | Out-Null
+            }
         } finally {
             Pop-Location
         }
