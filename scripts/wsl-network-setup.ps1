@@ -162,21 +162,25 @@ $res = Sync-PortProxy $Distro $Ports
 Write-Host "Firewall и PortProxy настроены -> $($res.Ip) (TCP $($Ports -join ', '))"
 
 if ($Install) {
-    $psExe = (Get-Command powershell.exe).Source
+    $wscriptExe = (Get-Command wscript.exe).Source
+    $hiddenLauncher = Join-Path $PSScriptRoot 'run-hidden.vbs'
+    if (-not (Test-Path $hiddenLauncher)) {
+        throw "Не найден скрытый лаунчер '$hiddenLauncher'"
+    }
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
 
-    # 1) At logon: wake WSL2 Ubuntu + keep anchor + sync portproxy
-    $bootAction = New-ScheduledTaskAction -Execute $psExe -WorkingDirectory $Root `
-        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Distro $Distro"
+    # 1) At logon: wake WSL2 Ubuntu + keep anchor + sync portproxy (via wscript.exe to avoid console flash)
+    $bootAction = New-ScheduledTaskAction -Execute $wscriptExe -WorkingDirectory $Root `
+        -Argument "//B //NoLogo `"$hiddenLauncher`" `"$PSCommandPath`" -Distro $Distro"
     $bootTrigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     Register-ScheduledTask -TaskName $TaskName -Action $bootAction -Trigger $bootTrigger -Principal $principal -Settings $settings `
         -Description "Автозапуск WSL2 Ubuntu (Docker Engine) и проброс портов 80/443 для HomeMusic" -Force | Out-Null
 
     # 2) Every 2 minutes (zero-wake): re-sync portproxy if WSL2 restarted and changed IP
-    $syncAction = New-ScheduledTaskAction -Execute $psExe -WorkingDirectory $Root `
-        -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -SyncOnly -Distro $Distro"
+    $syncAction = New-ScheduledTaskAction -Execute $wscriptExe -WorkingDirectory $Root `
+        -Argument "//B //NoLogo `"$hiddenLauncher`" `"$PSCommandPath`" -SyncOnly -Distro $Distro"
     $syncTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
         -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)
     $syncSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
@@ -184,5 +188,5 @@ if ($Install) {
     Register-ScheduledTask -TaskName $SyncTaskName -Action $syncAction -Trigger $syncTrigger -Principal $principal -Settings $syncSettings `
         -Description "Обновление netsh portproxy 80/443 при смене IP WSL2 Ubuntu (zero-wake)" -Force | Out-Null
 
-    Write-Host "Установлены задачи: '$TaskName' (при входе) и '$SyncTaskName' (каждые 2 мин, zero-wake)."
+    Write-Host "Установлены задачи: '$TaskName' (при входе) и '$SyncTaskName' (каждые 2 мин, zero-wake, скрытый запуск)."
 }
