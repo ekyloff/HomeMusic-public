@@ -16,7 +16,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import background_policy
+from app import background_policy, host_guard
 from app.db import session_scope
 from app.library import probe
 from app.library.layout import library_abs
@@ -155,6 +155,8 @@ async def backfill_batch(limit: int = BATCH_SIZE) -> int:
 
     results: list[tuple[int, LoudnessInfo]] = []
     for file_id, rel_path in rows:
+        if host_guard.paused():
+            break
         try:
             info = await analyze(library_abs(rel_path))
         except (probe.ProbeError, TimeoutError, OSError, ValueError) as exc:
@@ -162,6 +164,8 @@ async def backfill_batch(limit: int = BATCH_SIZE) -> int:
             info = LoudnessInfo()
         results.append((file_id, info))
 
+    if not results:
+        return 0
     now = utcnow()
     async with session_scope() as s:
         ids = [fid for fid, _ in results]
@@ -175,7 +179,7 @@ async def backfill_batch(limit: int = BATCH_SIZE) -> int:
             f.music_start_ms = info.music_start_ms
             f.music_end_ms = info.music_end_ms
             f.loudness_checked_at = now
-    return len(rows)
+    return len(results)
 
 
 async def loop() -> None:
@@ -185,10 +189,15 @@ async def loop() -> None:
         policy = await background_policy.sleep_until_allowed()
         if policy is None:
             continue
+        if host_guard.paused():
+            await asyncio.sleep(30)
+            continue
         delay = 600
         try:
             n = await backfill_batch()
-            if n >= BATCH_SIZE:
+            if host_guard.paused():
+                delay = 30
+            elif n >= BATCH_SIZE:
                 delay = 8
             elif n > 0:
                 delay = 60
