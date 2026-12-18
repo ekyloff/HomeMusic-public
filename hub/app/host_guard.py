@@ -139,12 +139,17 @@ async def load(s: AsyncSession) -> None:
         _apply_local("idle", 0.0, "")
 
 
-async def loaded_models() -> list[str]:
-    """List local Ollama models currently loaded in VRAM across all configured local Ollama URLs."""
+async def loaded_models_info() -> tuple[list[str], list[str]]:
+    """Return `(loaded_names, cpu_offloaded_names)` from local Ollama `/api/ps`.
+
+    A model is flagged as CPU-offloaded when `size > 0` and `size_vram < size * 0.5`
+    (e.g. when the WSL2 CUDA bridge drops and Ollama silently falls back to CPU/RAM).
+    """
     roots = local_ollama_urls()
     if not roots:
-        return []
+        return [], []
     names: list[str] = []
+    cpu_names: list[str] = []
     async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.5)) as client:
         for root in roots:
             try:
@@ -158,10 +163,29 @@ async def loaded_models() -> list[str]:
             if not isinstance(models, list):
                 continue
             for item in models:
-                if isinstance(item, dict):
-                    name = item.get("name") or item.get("model")
-                    if isinstance(name, str) and name and name not in names:
-                        names.append(name)
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name") or item.get("model")
+                if not isinstance(name, str) or not name:
+                    continue
+                if name not in names:
+                    names.append(name)
+                size = item.get("size")
+                size_vram = item.get("size_vram")
+                if (
+                    isinstance(size, int | float)
+                    and size > 0
+                    and isinstance(size_vram, int | float)
+                    and size_vram < size * 0.5
+                    and name not in cpu_names
+                ):
+                    cpu_names.append(name)
+    return names, cpu_names
+
+
+async def loaded_models() -> list[str]:
+    """List local Ollama models currently loaded across all configured local Ollama URLs."""
+    names, _ = await loaded_models_info()
     return names
 
 

@@ -295,6 +295,7 @@ class HostStateOut(Schema):
     reason: str = ""
     remaining_s: float = 0.0
     ollama_loaded: list[str] = Field(default_factory=list)
+    ollama_cpu_models: list[str] = Field(default_factory=list)
     unloaded: list[str] = Field(default_factory=list)
 
 
@@ -302,12 +303,14 @@ class HostStateOut(Schema):
             dependencies=[Depends(_require_host_guard)])
 async def get_host_state() -> HostStateOut:
     snap = host_guard.snapshot()
+    loaded, cpu_models = await host_guard.loaded_models_info()
     return HostStateOut(
         paused=snap.paused,
         state=snap.state,
         reason=snap.reason,
         remaining_s=snap.remaining_s,
-        ollama_loaded=await host_guard.loaded_models(),
+        ollama_loaded=loaded,
+        ollama_cpu_models=cpu_models,
     )
 
 
@@ -319,11 +322,13 @@ async def set_host_state(body: HostStateIn, s: AsyncSession = Depends(get_sessio
     )
     await s.commit()
     snap = host_guard.snapshot()
+    loaded, cpu_models = await host_guard.loaded_models_info()
     return HostStateOut(
         paused=snap.paused,
         state=snap.state,
         reason=snap.reason,
         remaining_s=snap.remaining_s,
-        ollama_loaded=await host_guard.loaded_models(),
+        ollama_loaded=loaded,
+        ollama_cpu_models=cpu_models,
         unloaded=unloaded,
     )

@@ -84,18 +84,21 @@ function Load-Config {
         heartbeat_seconds    = 45
         ttl_seconds          = 120
         unload_on_active     = $true
-        reclaim_on_active    = $true
-        reclaim_on_gaming    = $true
-        reclaim_bytes        = '3G'
-        extra_game_processes = @()
-        ignore_processes     = @()
+        reclaim_on_active               = $true
+        reclaim_on_gaming               = $true
+        reclaim_bytes                   = '3G'
+        restart_ollama_on_cpu           = $true
+        ollama_cpu_check_seconds        = 60
+        ollama_restart_cooldown_seconds = 180
+        extra_game_processes            = @()
+        ignore_processes                = @()
     }
     if (Test-Path $ConfigPath) {
         $raw = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($k in @('idle_minutes', 'poll_seconds', 'heartbeat_seconds', 'ttl_seconds')) {
+        foreach ($k in @('idle_minutes', 'poll_seconds', 'heartbeat_seconds', 'ttl_seconds', 'ollama_cpu_check_seconds', 'ollama_restart_cooldown_seconds')) {
             if ($null -ne $raw.$k) { $cfg[$k] = [int]$raw.$k }
         }
-        foreach ($k in @('unload_on_active', 'reclaim_on_active', 'reclaim_on_gaming')) {
+        foreach ($k in @('unload_on_active', 'reclaim_on_active', 'reclaim_on_gaming', 'restart_ollama_on_cpu')) {
             if ($null -ne $raw.$k) { $cfg[$k] = [bool]$raw.$k }
         }
         if ($raw.reclaim_bytes) { $cfg['reclaim_bytes'] = [string]$raw.reclaim_bytes }
@@ -342,6 +345,56 @@ function Stop-OllamaLocal([string]$ModelName) {
     }
 }
 
+$script:LastOllamaRestartAt = [DateTime]::MinValue
+
+function Restart-OllamaLocal([string]$Reason, [int]$CooldownSeconds = 180) {
+    $now = Get-Date
+    if ((($now - $script:LastOllamaRestartAt).TotalSeconds) -lt $CooldownSeconds) {
+        return $false
+    }
+    $script:LastOllamaRestartAt = $now
+    $distro = Resolve-WslDistro
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    if ($distro -eq 'Ubuntu') {
+        $psi.FileName = 'wsl.exe'
+        $psi.Arguments = '-d Ubuntu -- docker restart homemusic_ollama'
+    } else {
+        $psi.FileName = 'docker'
+        $psi.Arguments = 'restart homemusic_ollama'
+    }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        if ($null -ne $p) {
+            if (-not $p.WaitForExit(25000)) {
+                try { $p.Kill($true) } catch { try { $p.Kill() } catch { } }
+                Write-Log ("warn: ollama CPU fallback ({0}) -> docker restart timed out (25s)" -f $Reason)
+                $p.Dispose()
+                return $false
+            }
+            $code = $p.ExitCode
+            $p.Dispose()
+            if ($code -eq 0) {
+                Write-Log ("ollama CPU fallback ({0}) -> restarted homemusic_ollama to restore CUDA" -f $Reason)
+                return $true
+            }
+            Write-Log ("warn: ollama CPU fallback ({0}) -> docker restart exited {1}" -f $Reason, $code)
+        }
+    } catch {
+        Write-Log ("warn: ollama CPU fallback ({0}) -> docker restart failed: {1}" -f $Reason, $_.Exception.Message)
+    }
+    return $false
+}
+
+function Check-OllamaCpuFallback($Resp, [hashtable]$Cfg) {
+    if (-not $Cfg['restart_ollama_on_cpu'] -or $null -eq $Resp) { return $false }
+    $cpuModels = @($Resp.ollama_cpu_models | Where-Object { $_ })
+    if ($cpuModels.Count -eq 0) { return $false }
+    return Restart-OllamaLocal ($cpuModels -join ', ') $Cfg['ollama_restart_cooldown_seconds']
+}
+
 $script:ReclaimProc = $null
 $script:ReclaimStartedAt = [DateTime]::MinValue
 $script:ReclaimTimeoutS = 90
@@ -498,7 +551,7 @@ if ($Status) {
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     $taskState = if ($task) { $task.State } else { 'не установлена' }
     Write-Host ("Автозапуск     : {0} ({1})" -f $TaskName, $taskState)
-    Write-Host ("Конфиг         : idle={0}м, poll={1}с, heartbeat={2}с, ttl={3}с, unload_on_active={4}" -f $Cfg['idle_minutes'], $Cfg['poll_seconds'], $Cfg['heartbeat_seconds'], $Cfg['ttl_seconds'], $Cfg['unload_on_active'])
+    Write-Host ("Конфиг         : idle={0}м, poll={1}с, heartbeat={2}с, ttl={3}с, unload_on_active={4}, restart_ollama_on_cpu={5}" -f $Cfg['idle_minutes'], $Cfg['poll_seconds'], $Cfg['heartbeat_seconds'], $Cfg['ttl_seconds'], $Cfg['unload_on_active'], $Cfg['restart_ollama_on_cpu'])
     Write-Host ("Локальный ПК   : state={0}, reason={1}, idle={2:N0}с" -f $det.State, $det.Reason, $det.IdleSeconds)
     if (-not $Token) {
         Write-Host 'HOST_GUARD_TOKEN не найден в .env (выполните -Install).'
@@ -507,6 +560,8 @@ if ($Status) {
     try {
         $resp = Invoke-RestMethod -Uri "$HubUrl/api/system/host-state" -Method Get -Headers @{ Authorization = "Bearer $Token" } -TimeoutSec 5
         $loaded = if ($resp.ollama_loaded -and $resp.ollama_loaded.Count) { $resp.ollama_loaded -join ', ' } else { 'пусто (VRAM свободна)' }
+        $cpuFallback = @($resp.ollama_cpu_models | Where-Object { $_ })
+        if ($cpuFallback.Count -gt 0) { $loaded = "{0} [CPU FALLBACK: {1}]" -f $loaded, ($cpuFallback -join ', ') }
         Write-Host ("Хаб host-guard : state={0}, paused={1}, осталось={2}с, reason={3}" -f $resp.state, $resp.paused, $resp.remaining_s, $resp.reason)
         Write-Host ("Ollama VRAM    : {0}" -f $loaded)
     } catch {
@@ -523,6 +578,7 @@ if ($Once) {
     $det = Detect-HostState $Cfg $ExtraSet $LocalIgnore $true
     $unload = ($det.State -eq 'gaming') -or ($Cfg['unload_on_active'] -and $det.State -eq 'active')
     $resp = Send-HostState -Token $Token -Detected $det -UnloadAi:$unload -TtlSeconds $Cfg['ttl_seconds'] -ModelName $ModelName
+    $null = Check-OllamaCpuFallback $resp $Cfg
     $wantReclaim = ($Cfg['reclaim_on_gaming'] -and $det.State -eq 'gaming') -or ($Cfg['reclaim_on_active'] -and $det.State -eq 'active')
     if ($wantReclaim) { $null = Start-WslReclaim $Cfg['reclaim_bytes'] }
     Write-Log ("once: state={0} reason='{1}' paused={2} unloaded=[{3}]" -f $det.State, $det.Reason, $resp.paused, ($resp.unloaded -join ', '))
@@ -544,6 +600,7 @@ try {
     $lastState = ''
     $lastReason = ''
     $lastSentAt = [DateTime]::MinValue
+    $lastOllamaCheckAt = [DateTime]::MinValue
     $reclaimAgainAt = $null
 
     while ($true) {
@@ -559,6 +616,8 @@ try {
                 $unloadAi = $wantsUnload -and ($changed -or $lastState -ne $det.State)
                 $resp = Send-HostState -Token $Token -Detected $det -UnloadAi:$unloadAi -TtlSeconds $Cfg['ttl_seconds'] -ModelName $ModelName
                 $lastSentAt = $now
+                $lastOllamaCheckAt = $now
+                $restartedOllama = Check-OllamaCpuFallback $resp $Cfg
                 $unloadedAny = ($null -ne $resp.unloaded) -and ($resp.unloaded.Count -gt 0)
                 if ($changed -or $unloadedAny) {
                     $unloadedText = if ($unloadedAny) { " unloaded=$($resp.unloaded -join ',')" } else { '' }
@@ -571,7 +630,7 @@ try {
                         ($Cfg['reclaim_on_gaming'] -and $det.State -eq 'gaming') -or
                         ($Cfg['reclaim_on_active'] -and $det.State -eq 'active')
                     )) -or
-                    ($unloadedAny -and ($Cfg['reclaim_on_gaming'] -or $Cfg['reclaim_on_active']))
+                    (($unloadedAny -or ($restartedOllama -and $det.State -ne 'idle')) -and ($Cfg['reclaim_on_gaming'] -or $Cfg['reclaim_on_active']))
                 )
                 if ($doReclaim) {
                     # Immediate reclaim + follow-up at +65 s after any in-flight Whisper large-v3 track finishes unloading
@@ -580,6 +639,14 @@ try {
                 }
                 $lastState = $det.State
                 $lastReason = $det.Reason
+            } elseif ($det.State -eq 'idle' -and $Cfg['restart_ollama_on_cpu'] -and (($now - $lastOllamaCheckAt).TotalSeconds -ge $Cfg['ollama_cpu_check_seconds'])) {
+                $lastOllamaCheckAt = $now
+                try {
+                    $checkResp = Invoke-RestMethod -Uri "$HubUrl/api/system/host-state" -Method Get -Headers @{ Authorization = "Bearer $Token" } -TimeoutSec 5
+                    $null = Check-OllamaCpuFallback $checkResp $Cfg
+                } catch {
+                    # Transient hub error during idle; retry on next check interval
+                }
             }
 
             if ($null -ne $reclaimAgainAt) {

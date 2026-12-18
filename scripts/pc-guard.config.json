@@ -7,6 +7,9 @@
   "reclaim_on_active": true,
   "reclaim_on_gaming": true,
   "reclaim_bytes": "3G",
+  "restart_ollama_on_cpu": true,
+  "ollama_cpu_check_seconds": 60,
+  "ollama_restart_cooldown_seconds": 180,
   "extra_game_processes": [],
   "ignore_processes": []
 }

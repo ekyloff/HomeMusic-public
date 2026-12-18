@@ -192,3 +192,45 @@ async def test_mix_naming_skips_llm_while_host_paused(env, monkeypatch: pytest.M
     title, desc = await naming.name_mix(1, [], datetime(2026, 12, 14, 18, 43), {})
     assert title.startswith("Микс дня")
     assert desc == ""
+
+
+@pytest.mark.asyncio
+async def test_host_state_reports_ollama_cpu_fallback(env, monkeypatch: pytest.MonkeyPatch, respx_mock):
+    monkeypatch.setenv("HOST_GUARD_TOKEN", "secret-guard-token")
+    monkeypatch.setenv("LLM_BASE_URL", "http://ollama:11434/v1")
+    monkeypatch.setenv("LLM_MODEL", "gemma4-12b-uncensored:latest")
+    get_settings.cache_clear()
+    headers = {"Authorization": "Bearer secret-guard-token"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=env["app"]), base_url="http://test") as client:
+        # Healthy GPU load (95%+ VRAM) -> ollama_cpu_models is empty
+        respx_mock.get("http://ollama:11434/api/ps").mock(
+            return_value=httpx.Response(200, json={
+                "models": [{"name": "gemma4-12b-uncensored:latest", "size": 8_100_000_000, "size_vram": 7_800_000_000}]
+            })
+        )
+        r = await client.get("/api/system/host-state", headers=headers)
+        assert r.status_code == 200
+        assert r.json()["ollama_loaded"] == ["gemma4-12b-uncensored:latest"]
+        assert r.json()["ollama_cpu_models"] == []
+
+        # CUDA bridge dropped -> 100% CPU fallback (size_vram == 0)
+        respx_mock.get("http://ollama:11434/api/ps").mock(
+            return_value=httpx.Response(200, json={
+                "models": [{"name": "gemma4-12b-uncensored:latest", "size": 8_100_000_000, "size_vram": 0}]
+            })
+        )
+        r = await client.get("/api/system/host-state", headers=headers)
+        assert r.status_code == 200
+        assert r.json()["ollama_loaded"] == ["gemma4-12b-uncensored:latest"]
+        assert r.json()["ollama_cpu_models"] == ["gemma4-12b-uncensored:latest"]
+
+        # Partial spill (>50% in RAM) -> also flagged
+        respx_mock.get("http://ollama:11434/api/ps").mock(
+            return_value=httpx.Response(200, json={
+                "models": [{"name": "gemma4-12b-uncensored:latest", "size": 8_100_000_000, "size_vram": 2_000_000_000}]
+            })
+        )
+        loaded, cpu_models = await host_guard.loaded_models_info()
+        assert loaded == ["gemma4-12b-uncensored:latest"]
+        assert cpu_models == ["gemma4-12b-uncensored:latest"]
