@@ -93,3 +93,53 @@ def test_vocal_engine_periodic_trim_runs_every_n_tracks(settings, monkeypatch):
     assert engine._maybe_periodic_trim() is True
     assert calls == 1
     assert engine._maybe_periodic_trim() is False
+
+
+@pytest.mark.asyncio
+async def test_worker_defers_loading_while_vocal_engine_is_warm(settings, tmp_path):
+    import asyncio
+    import time
+
+    import httpx
+
+    from app.db import Store
+    from app.models import load_model
+    from app.worker import Engine, Worker
+
+    vocal = VocalEngine(settings)
+    assert vocal.active_or_warm() is False
+    vocal._roformer = object()
+    vocal._last_used = time.monotonic()
+    assert vocal.active_or_warm(hold_s=45.0) is True
+    assert vocal.active_or_warm(hold_s=0.0) is False
+
+    store = Store(tmp_path / "test.db")
+    src = tmp_path / "clip.wav"
+    store.enqueue([("k1", "path", str(src))], model="fake", force=True)
+    loads = 0
+
+    def counting_factory(s):
+        nonlocal loads
+        loads += 1
+        return load_model(s)
+
+    hold = True
+    eng = Engine(settings, counting_factory, name="fake")
+    async with httpx.AsyncClient() as client:
+        worker = Worker(settings, store, eng, client, 8000, defer_while=lambda: hold)
+        task = asyncio.create_task(worker.run())
+        try:
+            await asyncio.sleep(0.15)
+            assert loads == 0  # deferred while vocal batch is warm
+            hold = False
+            worker.wake.set()
+            await asyncio.sleep(0.2)
+            assert loads == 1  # loaded once vocal batch cooled down
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            store.close()
+

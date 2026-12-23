@@ -380,7 +380,9 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
         client = httpx.AsyncClient(timeout=settings.download_timeout_s, follow_redirects=True)
         # the sample rate is the model's; known without loading it
         sr = 8000 if settings.model == "fake" else 24000
-        worker = Worker(settings, store, engine, client, sr, on_idle=vocal.maybe_unload)
+        worker = Worker(
+            settings, store, engine, client, sr, on_idle=vocal.maybe_unload, defer_while=vocal.active_or_warm,
+        )
         app.state.store, app.state.engine, app.state.worker, app.state.index = store, engine, worker, Index()
         app.state.geometry = Geometry()
         app.state.text_cache = {}

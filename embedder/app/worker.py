@@ -161,6 +161,7 @@ class Worker:
         sr: int,
         *,
         on_idle: Callable[[], Awaitable[None]] | None = None,
+        defer_while: Callable[[], bool] | None = None,
     ):
         self.s = settings
         self.store = store
@@ -171,6 +172,7 @@ class Worker:
         self.stats = Stats()
         self._sem = asyncio.Semaphore(settings.downloads)
         self._on_idle = on_idle
+        self._defer_while = defer_while
 
     async def _prepare_one(self, it: Item) -> np.ndarray | None:
         async with self._sem:
@@ -249,6 +251,12 @@ class Worker:
                 if pending is None:
                     if not self.store.pending():
                         await self._idle()
+                        continue
+                    if self.engine.model is None and self._defer_while is not None and self._defer_while():
+                        # Hold off unloading VocalEngine while a multi-track vocal job is actively running.
+                        self.wake.clear()
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(self.wake.wait(), min(max(self.s.poll_s, 5.0), 15.0))
                         continue
                     if not await self._load_or_wait():
                         continue

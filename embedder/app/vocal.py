@@ -74,6 +74,7 @@ VOCAL_RATIO_INSTRUMENTAL = 0.04
 UTIL_CHECK_INTERVAL_S = 25.0
 UTIL_SETTLE_S = 1.8
 PERIODIC_TRIM_EVERY = 15
+VOCAL_BATCH_HOLD_S = 45.0
 
 _HALLUCINATION_RE = re.compile(
     r"(?:субтитр\w*\s+(?:с?делал|создавал|подготовил|добавил)\w*|редактор\s+субтитр\w*|dimatorzok"
@@ -182,6 +183,12 @@ class VocalEngine:
 
     def paused(self) -> bool:
         return time.monotonic() < self._paused_until
+
+    def active_or_warm(self, hold_s: float = VOCAL_BATCH_HOLD_S) -> bool:
+        """True while analyzing a track or between back-to-back tracks of an active vocal job, preventing 7 GB model ping-pong."""
+        return self.lock.locked() or (
+            self.is_loaded and not self.paused() and (time.monotonic() - self._last_used) < hold_s
+        )
 
     @property
     def paused_s(self) -> float:
@@ -450,6 +457,7 @@ class VocalEngine:
                 try:
                     ratio, vocal_16k = await asyncio.to_thread(run_windowed)
                 finally:
+                    stereo = np.empty((0, 0), dtype=np.float32)
                     self._last_used = time.monotonic()
                 self._last_used = time.monotonic()
                 hits = await asyncio.to_thread(
@@ -505,6 +513,7 @@ class VocalEngine:
             try:
                 ratio, vocal_16k, words, lang, forced_spans, trim = await asyncio.to_thread(run_gpu)
             finally:
+                stereo = np.empty((0, 0), dtype=np.float32)
                 self._last_used = time.monotonic()
             self._last_used = time.monotonic()
 
