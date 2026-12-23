@@ -364,9 +364,8 @@ async def _lastfm_similar_fallback(p: Profile, seeds: list[TasteTrack]) -> list[
             if prev is None or match > prev[1]:
                 best_match[k] = (name, match)
     picked = [name for name, _ in sorted(best_match.values(), key=lambda x: -x[1])[:10]]
-    found = await asyncio.gather(*(artist_by_name(n) for n in picked), return_exceptions=True)
-    pages = await asyncio.gather(*(lookup.artist_page([ref]) for ref in found if isinstance(ref, str)),
-                                 return_exceptions=True)
+    found = await _map_limited_safe(picked, artist_by_name)
+    pages = await _map_limited_safe([ref for ref in found if isinstance(ref, str)], lambda ref: lookup.artist_page([ref]))
     return interleave([page.top_tracks[:3] for page in pages if page is not None and not isinstance(page, BaseException)])
 
 
