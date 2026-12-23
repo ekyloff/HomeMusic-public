@@ -161,3 +161,37 @@ async def test_bg_translate_pick_next_compiles_with_aliased_exists(hub_env):
     async with session_scope() as s:
         picked = await bg_translate._pick_next(s, "ru", "gemma4-12b-uncensored:latest")
     assert picked is None
+
+
+def test_accel_path_supports_music_only_mode(tmp_path, monkeypatch):
+    from app.api import listen as listen_api
+
+    music_root = tmp_path / "music"
+    data_dir = tmp_path / "data"
+    music_root.mkdir()
+    data_dir.mkdir()
+    song = music_root / "FORTUNA 812" / "ParisLove.mp3"
+    song.parent.mkdir()
+    song.write_bytes(b"ok")
+    cached = data_dir / "copy.mp3"
+    cached.write_bytes(b"ok")
+
+    monkeypatch.setattr(
+        listen_api,
+        "get_settings",
+        lambda: SimpleNamespace(music_root=music_root, data_dir=data_dir),
+    )
+
+    local = SimpleNamespace(host="127.0.0.1")
+    public = SimpleNamespace(host="203.0.113.10")
+    assert (
+        listen_api.accel_path(SimpleNamespace(headers={"x-homemusic-accel": "music"}, client=local), song)
+        == "/_files/music/FORTUNA%20812/ParisLove.mp3"
+    )
+    assert listen_api.accel_path(SimpleNamespace(headers={"x-homemusic-accel": "music"}, client=local), cached) is None
+    assert (
+        listen_api.accel_path(SimpleNamespace(headers={"x-homemusic-accel": "1"}, client=local), cached)
+        == "/_files/data/copy.mp3"
+    )
+    assert listen_api.accel_path(SimpleNamespace(headers={"x-homemusic-accel": "music"}, client=public), song) is None
+    assert listen_api.accel_path(SimpleNamespace(headers={}, client=local), song) is None

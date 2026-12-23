@@ -130,13 +130,15 @@ def accel_path(request: Request, path: Path) -> str | None:
     ranges a seek asks for, and Python sends no audio. The music folder and the Hub's data folder are the ones the
     gateway has (docker-compose.yml: under /srv/_files); a file elsewhere, or a request not through the gateway, is
     sent by the Hub."""
-    if request.headers.get(ACCEL_HEADER) != "1":
+    mode = request.headers.get(ACCEL_HEADER)
+    if mode not in ("1", "music"):
         return None
     if not _trusted_accel_peer(request.client.host if request.client else None):
         return None
     s = get_settings()
     resolved = path.resolve()
-    for name, root in (("music", s.music_root), ("data", s.data_dir)):
+    roots = (("music", s.music_root),) if mode == "music" else (("music", s.music_root), ("data", s.data_dir))
+    for name, root in roots:
         root_resolved = root.resolve()
         if resolved.is_relative_to(root_resolved):
             rel = resolved.relative_to(root_resolved)
