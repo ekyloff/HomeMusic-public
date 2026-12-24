@@ -258,3 +258,56 @@ async def collage_cover_urls(s: AsyncSession, playlist_id: int, limit: int = 4) 
         if len(urls) >= limit:
             break
     return urls
+
+
+VALID_MIX_PRESETS = frozenset({"auto", "fade", "rise", "beat"})
+VALID_MIX_BARS = frozenset({2, 4, 8})
+
+
+async def transitions_of(s: AsyncSession, playlist_id: int) -> dict[str, dict[str, str | int]]:
+    """Per-track custom mix transition settings (`{str(track_id): {"preset": ..., "bars": ...}}`) for a playlist."""
+    rows = (await s.execute(
+        select(PlaylistItem.track_id, PlaylistItem.mix_transition).where(
+            PlaylistItem.playlist_id == playlist_id,
+            PlaylistItem.mix_transition.is_not(None),
+        )
+    )).all()
+    out: dict[str, dict[str, str | int]] = {}
+    for track_id, cfg in rows:
+        if not isinstance(cfg, dict):
+            continue
+        preset = cfg.get("preset")
+        bars = cfg.get("bars")
+        clean_preset = preset if isinstance(preset, str) and preset in VALID_MIX_PRESETS else "auto"
+        clean_bars = bars if isinstance(bars, int) and bars in VALID_MIX_BARS else 4
+        out[str(track_id)] = {"preset": clean_preset, "bars": clean_bars}
+    return out
+
+
+async def set_mix_enabled(s: AsyncSession, p: Playlist, enabled: bool) -> None:
+    p.mix_enabled = bool(enabled)
+    p.updated_at = utcnow()
+    await s.flush()
+
+
+async def set_item_transition(
+    s: AsyncSession,
+    p: Playlist,
+    track_id: int,
+    transition: dict[str, str | int] | None,
+) -> bool:
+    await lock(s, p.id)
+    item = (await s.execute(
+        select(PlaylistItem).where(PlaylistItem.playlist_id == p.id, PlaylistItem.track_id == track_id).limit(1)
+    )).scalar_one_or_none()
+    if item is None:
+        return False
+    item.mix_transition = transition
+    p.updated_at = utcnow()
+    await s.flush()
+    return True
+
+
+async def track_duration(s: AsyncSession, track_id: int) -> float | None:
+    t = await s.get(Track, track_id)
+    return float(t.duration_s) if t is not None and t.duration_s else None

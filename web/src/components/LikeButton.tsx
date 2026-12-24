@@ -43,7 +43,9 @@ export function LikeButton({
       aria-pressed={liked}
       label={liked ? `Убрать «${title}» из любимого` : `«${title}» — в любимое`}
       disabled={busy}
-      onClick={async () => {
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={async (e) => {
+        e.stopPropagation();
         setBusy(true);
         try { await toggleLike(target); } finally { setBusy(false); }
       }}

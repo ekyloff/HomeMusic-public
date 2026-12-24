@@ -4,8 +4,12 @@ import { applyDeckLoudness, refreshAudioGraph } from './audioGraph';
 import { pinAudioBlob } from './audioBlobs';
 import { castLoadTrack, isCasting } from './chromecast';
 import {
+  fileTaken,
   initListenLifecycle,
+  next,
   pause,
+  playQueueAt,
+  prev,
   resume,
   seek,
   setVolume,
@@ -43,13 +47,11 @@ import {
 import { persistListening } from './listenPersistence';
 import { clearPrefetching, prefetchNext, refreshInfo, resetRefreshed } from './listenPrefetch';
 import {
-  aheadIndex,
   automaticIndex,
   hasNext,
   manualCandidate,
   previewStep,
   restartsFirst,
-  stepFrom,
 } from './listenQueue';
 import {
   checkPlaybackCommitProgress,
@@ -98,7 +100,7 @@ import { hubReachable, recheckHub } from './reach';
 import { toast } from './ui';
 
 export { downloadRef, markQueued } from './listenDownloads';
-export { pause, seek, setVolume, stopListening, toggle };
+export { fileTaken, next, pause, playQueueAt, prev, seek, setVolume, stopListening, toggle };
 
 export {
   getLastTransitionMetrics,
@@ -405,7 +407,7 @@ function startNow(queue: readonly ListenTrack[], index: number, { auto = false, 
     track, pending: null, queue, index, context: rt.listContext, listId: rt.listId, page: rt.listPage,
     phase: autoplay ? 'resolving' : 'paused', info: source.info ?? said.get(source.ref) ?? source.kept ?? null,
     ...(list ? { shuffle: list.shuffleMode !== 'off', smart: false } : {}),
-    local: !!(source.reserve || source.kept || source.info),
+    local: Boolean(source.localFile),
     error: null, position: prepared?.currentTime ?? rt.pendingSeek,
     duration: prepared && Number.isFinite(prepared.duration) ? prepared.duration : track.duration_s || 0,
     ...(claim ? { manualQueue: curManual.filter((entry) => entry.key !== claim.key) } : {}),
@@ -421,7 +423,7 @@ function startNow(queue: readonly ListenTrack[], index: number, { auto = false, 
     };
   }
   const { ref, url, info: deviceInfo, localFile } = source;
-  const isLocalNow = !!(source.reserve || source.kept || source.info);
+  const isLocalNow = Boolean(localFile);
   onTrackActivated(track, ref, isLocalNow, autoplay);
   rt.activeLocal = localFile;
   pinAudioBlob(localFile?.blobId ?? null);
@@ -651,22 +653,6 @@ export function listenAll(
   run(list);
 }
 
-/** A tap on a track of the queue: it plays now, the queue stays as it is. */
-export function playQueueAt(index: number) {
-  const s = getListenState();
-  if (index === s.index) return toggle();
-  if (index < 0 || index >= s.queue.length) return;
-  if (!playableNow(s.queue[index], s.context)) return notOnDevice();
-  because('queue-tap');
-  start(s.queue, index);
-}
-
-/** Plays the next track of the queue; false at its end. */
-export function next(why = 'next'): boolean {
-  because(why);
-  return advance(false);
-}
-
 export { previewStep, restartsFirst };
 
 function advance(auto: boolean, wrap = true): boolean {
@@ -694,32 +680,6 @@ function nextAutomatic(auto: boolean, wrap: boolean): boolean {
   if (index < 0) return false;
   start(getListenState().queue, index, { auto, dir: 'next' });
   return true;
-}
-
-/** ⏮: back to the start of the track, or (near its start) the previous track. */
-export function prev() {
-  because(rt.cause ?? 'prev');
-  rt.skippedManualKeys.clear();
-  const s = getListenState();
-  const from = stepFrom();
-  const target = aheadIndex(from, -1);
-  if (from > 0 && target >= 0 && !restartsFirst()) start(s.queue, target, { dir: 'prev' });
-  else if (s.track) {
-    cancelManualOpening();
-    cancelPendingPlayback();
-    seek(0);
-    if (s.phase === 'ended' || s.phase === 'paused') resume();
-  }
-}
-
-/** The file of a library track was put in another's place («Найти другой файл», `api.fileTake`). */
-export function fileTaken(libraryTrackId: number) {
-  const s = getListenState();
-  const playing = s.track;
-  if (!playing || (playing.library_track_id !== libraryTrackId && s.info?.track_id !== libraryTrackId)) return;
-  said.clear();
-  because('file-taken');
-  start(s.queue, s.index, { immediate: true, position: 0, autoplay: true });
 }
 
 /** `track` from `seconds` in: the one playing is taken there (and plays on), another starts there. */

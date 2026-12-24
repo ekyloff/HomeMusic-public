@@ -1,8 +1,10 @@
 import { api } from '../api/client';
 import { getListenState, subscribeListening } from './listenState';
 import { isUpload } from './listenTrack';
+import { isDocumentHidden } from './visibility';
 
 const HEARTBEAT_MS = 30_000;
+const HIDDEN_HEARTBEAT_MS = 120_000;
 const SEEK_JUMP_S = 2.5;
 
 let activeSource: 'web' | 'cast' = 'web';
@@ -43,7 +45,8 @@ export function startNowPlayingReporter(): () => void {
     const now = Date.now();
     const expectedPos = lastPlaying ? lastPos + (now - lastSentAt) / 1000 : lastPos;
     const seeked = Math.abs(st.position - expectedPos) >= SEEK_JUMP_S;
-    const heartbeatDue = playing && now - lastSentAt >= HEARTBEAT_MS;
+    const interval = isDocumentHidden() ? HIDDEN_HEARTBEAT_MS : HEARTBEAT_MS;
+    const heartbeatDue = playing && now - lastSentAt >= interval;
 
     if (!force && key === lastKey && playing === lastPlaying && !seeked && !heartbeatDue) {
       return;
@@ -72,12 +75,17 @@ export function startNowPlayingReporter(): () => void {
   };
 
   const off = subscribeListening(() => send(false));
+  const onVisible = () => {
+    if (!isDocumentHidden() && getListenState().phase === 'playing') send(false);
+  };
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
   timer = window.setInterval(() => send(false), HEARTBEAT_MS);
   // Push initial state if already playing
   if (getListenState().track) send(true);
 
   return () => {
     off();
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
     if (timer !== undefined) window.clearInterval(timer);
   };
 }

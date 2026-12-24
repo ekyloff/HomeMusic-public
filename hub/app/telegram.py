@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import io
 import logging
@@ -267,22 +268,38 @@ async def send_playlist(
     *,
     name: str,
     total_tracks: int,
-    items: list[PlaylistAudioItem],
-    favorite_data: str,
-    queue_data: str,
+    items: list[PlaylistAudioItem] | None = None,
+    batches: list[list[PlaylistAudioItem]] | None = None,
+    favorite_data: str | None = None,
+    queue_data: str | None = None,
     cover: bytes | None = None,
     playlist_url: str | None = None,
     sender_id: int | None = None,
 ) -> None:
-    """Send a playlist as strictly one Telegram message:
-    - 0 tracks: playlist cover photo (or text) with link and inline buttons (`В очередь` + `❤️`).
-    - 1 track: single audio with playlist header, link and inline buttons.
-    - 2..5 tracks: audio media group with a unified caption on the last track (Telegram disallows reply_markup on media groups).
+    """Send a playlist or album to Telegram:
+    - 0 tracks: cover photo (or text) with link and optional inline buttons.
+    - 1 track: single audio with header, link and optional inline buttons.
+    - 2..100 tracks: 1..10 audio media-group batches (`<= 10` items each) paced by 1.1s so Telegram never errors with 400/429.
     """
-    markup = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="В очередь", callback_data=queue_data),
-        InlineKeyboardButton(text="❤️", callback_data=favorite_data),
-    ]])
+    markup: InlineKeyboardMarkup | None = None
+    if queue_data and favorite_data:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="В очередь", callback_data=queue_data),
+            InlineKeyboardButton(text="❤️", callback_data=favorite_data),
+        ]])
+    elif playlist_url:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Открыть в HomeMusic", url=playlist_url),
+        ]])
+
+    resolved_batches: list[list[PlaylistAudioItem]]
+    if batches is not None:
+        resolved_batches = [b for b in batches if b]
+    elif items:
+        resolved_batches = [items[i : i + 10] for i in range(0, len(items), 10)]
+    else:
+        resolved_batches = []
+
     chat = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
     async with bot_of(token, SEND_WAIT_S) as bot:
         signature_plain = ""
@@ -291,7 +308,8 @@ async def send_playlist(
             if sender.username:
                 signature_plain = f"От @{sender.username}"
 
-        title_line = f"<b>{html.escape(name[:200], quote=False)}</b>"
+        escaped_name = html.escape(name[:200], quote=False)
+        title_line = f"<b>{escaped_name}</b>"
         if total_tracks > 0:
             title_line += f" · {_tracks_word(total_tracks)}"
         parts = [title_line]
@@ -301,11 +319,11 @@ async def send_playlist(
             parts.append(f'<a href="{html.escape(playlist_url, quote=True)}">Открыть в HomeMusic</a>')
         caption = "\n".join(parts)
 
-        if not items:
+        if not resolved_batches:
             if cover:
                 await bot.send_photo(
                     chat_id=chat,
-                    photo=BufferedInputFile(cover, filename="playlist.jpg"),
+                    photo=BufferedInputFile(cover, filename="collection.jpg"),
                     caption=caption,
                     parse_mode="HTML",
                     reply_markup=markup,
@@ -321,34 +339,46 @@ async def send_playlist(
                 )
             return
 
-        if len(items) == 1:
-            item = items[0]
-            thumb = thumbnail(item.cover)
-            await bot.send_audio(
-                chat_id=chat,
-                audio=FSInputFile(item.path, filename=item.filename),
-                title=item.title[:256],
-                performer=item.performer[:256],
-                duration=int(item.duration_s) if item.duration_s else None,
-                thumbnail=BufferedInputFile(thumb, filename="cover.jpg") if thumb else None,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=markup,
-                request_timeout=SEND_WAIT_S,
-            )
-            return
+        total_batches = len(resolved_batches)
+        for batch_idx, batch in enumerate(resolved_batches):
+            if batch_idx > 0:
+                await asyncio.sleep(1.1)
 
-        media: list[InputMediaAudio] = []
-        last_idx = len(items) - 1
-        for idx, item in enumerate(items):
-            thumb = thumbnail(item.cover)
-            media.append(InputMediaAudio(
-                media=FSInputFile(item.path, filename=item.filename),
-                title=item.title[:256],
-                performer=item.performer[:256],
-                duration=int(item.duration_s) if item.duration_s else None,
-                thumbnail=BufferedInputFile(thumb, filename="cover.jpg") if thumb else None,
-                caption=caption if idx == last_idx else None,
-                parse_mode="HTML" if idx == last_idx else None,
-            ))
-        await bot.send_media_group(chat_id=chat, media=media, request_timeout=SEND_WAIT_S)
+            if total_batches == 1:
+                batch_caption = caption
+            elif batch_idx == 0:
+                batch_caption = f"{caption}\nЧасть 1/{total_batches}"
+            else:
+                batch_caption = f"<b>{escaped_name}</b> · Часть {batch_idx + 1}/{total_batches}"
+
+            if len(batch) == 1:
+                item = batch[0]
+                thumb = thumbnail(item.cover)
+                await bot.send_audio(
+                    chat_id=chat,
+                    audio=FSInputFile(item.path, filename=item.filename),
+                    title=item.title[:256],
+                    performer=item.performer[:256],
+                    duration=int(item.duration_s) if item.duration_s else None,
+                    thumbnail=BufferedInputFile(thumb, filename="cover.jpg") if thumb else None,
+                    caption=batch_caption,
+                    parse_mode="HTML",
+                    reply_markup=markup if batch_idx == total_batches - 1 else None,
+                    request_timeout=SEND_WAIT_S,
+                )
+                continue
+
+            media: list[InputMediaAudio] = []
+            last_idx = len(batch) - 1
+            for idx, item in enumerate(batch):
+                thumb = thumbnail(item.cover)
+                media.append(InputMediaAudio(
+                    media=FSInputFile(item.path, filename=item.filename),
+                    title=item.title[:256],
+                    performer=item.performer[:256],
+                    duration=int(item.duration_s) if item.duration_s else None,
+                    thumbnail=BufferedInputFile(thumb, filename="cover.jpg") if thumb else None,
+                    caption=batch_caption if idx == last_idx else None,
+                    parse_mode="HTML" if idx == last_idx else None,
+                ))
+            await bot.send_media_group(chat_id=chat, media=media, request_timeout=SEND_WAIT_S)

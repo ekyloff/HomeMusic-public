@@ -5,6 +5,7 @@ import { useInterval } from '../lib/hooks';
 import { useHubQuery } from '../lib/query';
 import { qk } from '../lib/queryKeys';
 import type { LyricsSettings } from '../lib/lyrics';
+import { Link } from '../lib/router';
 import { attempt, toast } from '../lib/ui';
 import { ServiceBadge } from '../components/ServiceBadge';
 
@@ -71,7 +72,30 @@ export function LyricsSettingsPage() {
         <ErrorState text={res.error ?? 'Не удалось загрузить'} onRetry={() => res.reload()} />
       ) : (
         <>
-          <p className="px-4 pb-3 text-sm text-muted">Хаб спрашивает источники сверху вниз и берёт первый найденный текст с таймингами. Найденное хранится в Хабе и открывается сразу, без интернета.</p>
+          <div className="px-4 pb-4">
+            <div className="card flex flex-wrap items-center justify-between gap-3 border border-accent/35 bg-accent/[0.07] p-3.5">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-bold">Стенд проверки текстов и караоке (Было ↔ Стало)</span>
+                  <Badge tone={v.auto_v2 ? 'accent' : 'muted'}>
+                    {v.auto_v2 ? 'Автоэталон v2 включён' : 'Теневой режим'}
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted">
+                  Живое сравнение по голосу: разделение слов и таймингов, срезка краевой рекламы и доразметка построчных треков до пословного караоке MMS_FA.
+                </p>
+              </div>
+              <Link to="/lyrics-lab" className="inline-flex min-h-9 shrink-0 items-center justify-center rounded-full bg-accent px-4 text-sm font-semibold text-on-accent hover:brightness-105">
+                Открыть стенд
+              </Link>
+            </div>
+          </div>
+
+          <p className="px-4 pb-3 text-sm text-muted">
+            {v.auto_v2
+              ? 'Хаб собирает текст сразу из нескольких источников сверху вниз, убирает рекламу и звёздочки цензуры, сверяет слова и тайминги с вокалом в записи и оставляет лучший слой караоке.'
+              : 'Хаб спрашивает источники сверху вниз и берёт первый найденный текст с таймингами. Найденное хранится в Хабе и открывается сразу, без интернета.'}
+          </p>
           <ul className="space-y-2 px-4" aria-label="Источники текстов">
             {v.sources.map((s, i) => {
               const h = HINTS[s.id];

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type CSS
 import { createPortal } from 'react-dom';
 import { imageUrl } from '../lib/img';
 import { useKeptImage } from '../lib/deviceFiles';
-import { useHubReachEpoch } from '../lib/reach';
+import { hubReachable, useHubReachEpoch } from '../lib/reach';
 import { goBack } from '../lib/router';
 import { downloadStatusLabel, percent } from '../lib/format';
 import { useBackDismiss } from '../lib/backDismiss';
@@ -115,15 +115,41 @@ export function Loading({ text = 'Загрузка…' }: { text?: ReactNode }) 
   );
 }
 
+const OFFLINE_TEXT_RE = /нет связи|офлайн|интернет|ошибка сети|не отвечает|Failed to fetch|NetworkError|Load failed/i;
+
 export function ErrorState({ text, onRetry }: { text: string; onRetry?: () => void }) {
+  useHubReachEpoch();
+  const offline = (typeof navigator !== 'undefined' && navigator.onLine === false) || !hubReachable() || OFFLINE_TEXT_RE.test(text);
+  const currentHash = typeof window !== 'undefined' ? (window.location.hash.replace(/^#/, '').split('?')[0] || '/home') : '/home';
+  const canGoBack = currentHash !== '/home' && currentHash !== '/';
   return (
-    <div className="flex flex-col items-center gap-4 px-6 py-14 text-center" role="alert">
-      <Icon name="alert" size={36} className="text-danger" />
-      <p className="max-w-full text-muted [overflow-wrap:anywhere]"><ServiceText text={text} /></p>
-      {onRetry && (
-        <Button small icon="refresh" onClick={onRetry}>
-          Повторить
-        </Button>
+    <div className="flex flex-col items-center gap-3.5 px-6 py-14 text-center" role={offline ? 'status' : 'alert'}>
+      {offline ? (
+        <div className="flex h-14 w-14 items-center justify-center rounded-full bg-surface text-muted">
+          <Icon name="radio" size={26} />
+        </div>
+      ) : (
+        <Icon name="alert" size={36} className="text-danger" />
+      )}
+      {offline && <p className="font-semibold text-fg">Нет связи с сервером</p>}
+      <p className="max-w-sm text-sm text-muted [overflow-wrap:anywhere]">
+        {offline && /Failed to fetch|NetworkError|Load failed/i.test(text)
+          ? 'Эта страница ещё не сохранена на устройстве — она откроется, когда появится интернет.'
+          : <ServiceText text={text} />}
+      </p>
+      {(canGoBack || onRetry) && (
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+          {canGoBack && (
+            <Button small variant={offline ? 'primary' : 'secondary'} icon="back" onClick={() => goBack('/home')}>
+              Вернуться назад
+            </Button>
+          )}
+          {onRetry && (
+            <Button small icon="refresh" onClick={onRetry}>
+              Повторить
+            </Button>
+          )}
+        </div>
       )}
     </div>
   );

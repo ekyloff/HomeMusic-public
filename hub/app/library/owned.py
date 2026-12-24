@@ -77,6 +77,8 @@ def file_out(f: TrackFile) -> FileOut:
         sample_peak=f.sample_peak,
         music_start_ms=f.music_start_ms,
         music_end_ms=f.music_end_ms,
+        bpm=f.bpm,
+        musical_key=f.musical_key,
     )
 
 

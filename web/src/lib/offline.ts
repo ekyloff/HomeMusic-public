@@ -419,7 +419,7 @@ async function fetchOne(ref: string): Promise<void> {
   const info = await api.listen(ref);
   // `X-HomeMusic-Prefetch`: this is no listen (the Hub counts a stream as one). `q=mobile`: the light copy (`app.light`:
   // about 160 kbit/s, as good to the ear) — a phone keeps thousands of tracks, and a browser gives a site only so much
-  const res = await fetch(`${listenStreamUrl(ref)}&q=mobile`, { credentials: 'include', headers: { 'X-HomeMusic-Prefetch': '1' } });
+  const res = await fetch(`${listenStreamUrl(ref, undefined, info.file_uid)}&q=mobile`, { credentials: 'include', headers: { 'X-HomeMusic-Prefetch': '1' } });
   if (!res.ok) throw new Error(`сервер ответил ${res.status}`);
   const blob = await res.blob();
   if (!blob.size) throw new Error('пустой файл');
@@ -539,8 +539,11 @@ function enqueue(items: readonly TrackOut[]) {
 /** The file of a track was put another in its place here (`FindFile`, «Качество звука»): a copy of it kept on the
  * device is fetched anew. The track by its ref or the library's id. */
 export function fileReplaced(track: { ref?: string | null; library_track_id?: number | null }) {
+  const libRef = track.library_track_id != null ? `lib:${track.library_track_id}` : null;
   const hits = [...tracks.values()].filter((k) =>
-    k.ref === track.ref || (track.library_track_id != null && k.track.library_track_id === track.library_track_id));
+    (track.ref != null && (k.ref === track.ref || k.track.ref === track.ref))
+    || (libRef != null && k.ref === libRef)
+    || (track.library_track_id != null && k.track.library_track_id === track.library_track_id));
   for (const kept of hits) {
     stale.add(kept.ref);
     if (!wanted.has(kept.ref)) wanted.set(kept.ref, kept.track);

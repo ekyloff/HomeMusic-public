@@ -788,7 +788,9 @@ export const libraryCoverUrl = (albumId: number, size = 300, bust?: string | num
   withQuery(`/api/library/albums/${albumId}/cover`, { size, v: bust });
 
 /** Audio of a catalog track for `<audio src>`; the Hub picks the file on the first request if needed. `play`: what this
- * browser does and does not play (`lib/formats`) — a file it cannot play comes as a copy it can. */
-export const listenStreamUrl = (ref: string, play: Formats = formats()) => withQuery('/api/listen/stream', { ref, ...play });
+ * browser does and does not play (`lib/formats`) — a file it cannot play comes as a copy it can. `v` differentiates
+ * replaced file revisions so the browser's media range buffer never splices an old codec header with a new file. */
+export const listenStreamUrl = (ref: string, play: Formats = formats(), v?: string | null) =>
+  withQuery('/api/listen/stream', { ref, ...play, v: v || undefined });
 
 export const uploadCoverUrl = (uploadId: number) => `/api/uploads/${uploadId}/cover`;

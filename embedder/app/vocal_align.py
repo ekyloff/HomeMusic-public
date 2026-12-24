@@ -342,6 +342,95 @@ def detect_trimmed_slice(
     )
 
 
+def estimate_mms_window_ms(
+    lyrics_lines: list[str],
+    whisper_words: list[WordStamp],
+    *,
+    existing_line_starts_ms: list[int] | None = None,
+    total_ms: int,
+) -> tuple[int, int]:
+    """Bound the `[start_ms, end_ms]` audio slice fed to `MMS_FA` so unscripted spoken intro/outro skits,
+    producer tags, or live crowd chatter outside the written lyrics cannot hijack CTC forced alignment."""
+    if total_ms < 12_000 or not lyrics_lines:
+        return 0, total_ms
+
+    line_norms: list[list[str]] = [[_norm_word(tok) for _, tok in _display_tokens(ln)] for ln in lyrics_lines]
+    flat_lines: list[int] = []
+    l_norms: list[str] = []
+    for li, toks in enumerate(line_norms):
+        for norm in toks:
+            flat_lines.append(li)
+            l_norms.append(norm)
+    if not l_norms:
+        return 0, total_ms
+
+    hits_by_line: dict[int, list[WordStamp]] = {}
+    if whisper_words:
+        w_norms = [_norm_word(w.w) for w in whisper_words]
+        matcher = difflib.SequenceMatcher(a=l_norms, b=w_norms, autojunk=False)
+        for block in matcher.get_matching_blocks():
+            for k in range(block.size):
+                li = flat_lines[block.a + k]
+                hits_by_line.setdefault(li, []).append(whisper_words[block.b + k])
+
+    strong_lines: list[tuple[int, int, int]] = []
+    for li, toks in enumerate(line_norms):
+        hits = hits_by_line.get(li) or []
+        if len(hits) >= 2 or (len(toks) == 1 and len(hits) == 1 and len(toks[0]) >= 4):
+            strong_lines.append((li, min(h.start_ms for h in hits), max(h.end_ms for h in hits)))
+
+    has_peer = (
+        existing_line_starts_ms is not None
+        and len(existing_line_starts_ms) == len(lyrics_lines)
+        and existing_line_starts_ms[0] >= 0
+    )
+    peer_0_ms = int(existing_line_starts_ms[0]) if has_peer and existing_line_starts_ms is not None else None
+
+    est_whisper_0_ms: int | None = None
+    first_strong_li = 0
+    if strong_lines and strong_lines[0][0] <= 4:
+        first_strong_li, first_hit_ms, _ = strong_lines[0]
+        lead_toks = sum(len(line_norms[k]) for k in range(first_strong_li))
+        est_whisper_0_ms = max(0, first_hit_ms - lead_toks * 450)
+
+    crop_start_ms = 0
+    cand_0: int | None = None
+    if peer_0_ms is not None and peer_0_ms >= 4000:
+        if est_whisper_0_ms is not None:
+            cand_0 = min(peer_0_ms, est_whisper_0_ms)
+        else:
+            early_w = [w for w in whisper_words if w.end_ms <= peer_0_ms - 2000]
+            if not early_w or whisper_match_ratio(lyrics_lines[:4], early_w) < 0.20:
+                cand_0 = peer_0_ms
+    elif est_whisper_0_ms is not None and est_whisper_0_ms >= 5000:
+        early_w = [w for w in whisper_words if w.end_ms <= est_whisper_0_ms - 1500]
+        head_slice = lyrics_lines[: max(4, first_strong_li + 3)]
+        if not early_w or whisper_match_ratio(head_slice, early_w) < 0.20:
+            cand_0 = est_whisper_0_ms
+
+    if cand_0 is not None and cand_0 >= 4000:
+        crop_start_ms = max(0, cand_0 - 1500)
+
+    crop_end_ms = total_ms
+    est_whisper_end_ms: int | None = None
+    if strong_lines and strong_lines[-1][0] >= max(0, len(lyrics_lines) - 5):
+        last_li, _, last_hit_ms = strong_lines[-1]
+        trail_toks = sum(len(line_norms[k]) for k in range(last_li + 1, len(lyrics_lines)))
+        est_whisper_end_ms = last_hit_ms + trail_toks * 500
+    peer_end_ms = (
+        int(existing_line_starts_ms[-1]) + max(4, len(line_norms[-1])) * 550 + 2000
+        if has_peer and existing_line_starts_ms is not None
+        else None
+    )
+    cand_end = max(peer_end_ms or 0, est_whisper_end_ms or 0)
+    if cand_end > crop_start_ms + 5000 and total_ms - cand_end >= 8000:
+        late_w = [w for w in whisper_words if w.start_ms >= cand_end + 1500]
+        if not late_w or whisper_match_ratio(lyrics_lines[-4:], late_w) < 0.20:
+            crop_end_ms = min(total_ms, cand_end + 2500)
+
+    return crop_start_ms, crop_end_ms
+
+
 def align_lyrics(
     lyrics_lines: list[str],
     whisper_words: list[WordStamp],
@@ -391,13 +480,11 @@ def align_lyrics(
 
     use_forced = forced_spans is not None and len(forced_spans) == len(lyric_tokens) and match_ratio >= 0.35
     anchors = sorted(matched)
-    stamped: list[tuple[int, int]] = []
-    if use_forced and forced_spans is not None:
-        stamped = forced_spans
-    elif anchors:
+    whisper_stamped: list[tuple[int, int]] = []
+    if anchors:
         for idx in range(len(lyric_tokens)):
             if idx in matched:
-                stamped.append((matched[idx].start_ms, matched[idx].end_ms))
+                whisper_stamped.append((matched[idx].start_ms, matched[idx].end_ms))
                 continue
             prev_a = max((a for a in anchors if a < idx), default=None)
             next_a = min((a for a in anchors if a > idx), default=None)
@@ -407,17 +494,42 @@ def align_lyrics(
                 t1 = max(t0 + 100, matched[next_a].start_ms)
                 start = round(t0 + frac * (t1 - t0))
                 step = max(120, round((t1 - t0) / max(1, next_a - prev_a)))
-                stamped.append((start, start + step))
+                whisper_stamped.append((start, start + step))
             elif next_a is not None:
                 gap = (next_a - idx) * 280
                 start = max(0, matched[next_a].start_ms - gap)
-                stamped.append((start, start + 260))
+                whisper_stamped.append((start, start + 260))
             elif prev_a is not None:
                 gap = (idx - prev_a) * 280
                 start = matched[prev_a].end_ms + gap - 280
-                stamped.append((start, start + 260))
+                whisper_stamped.append((start, start + 260))
             else:
-                stamped.append((0, 260))
+                whisper_stamped.append((0, 260))
+
+    if (
+        use_forced
+        and forced_spans is not None
+        and whisper_stamped
+        and existing_line_starts_ms is not None
+        and len(existing_line_starts_ms) == len(lyrics_lines)
+        and len(lyrics_lines) >= 6
+    ):
+        mms_first: dict[int, int] = {}
+        wh_first: dict[int, int] = {}
+        for idx, (li, _wi, _tok, _norm) in enumerate(lyric_tokens):
+            mms_first.setdefault(li, forced_spans[idx][0])
+            wh_first.setdefault(li, whisper_stamped[idx][0])
+        mms_diffs = [mms_first[li] - existing_line_starts_ms[li] for li in mms_first]
+        wh_diffs = [wh_first[li] - existing_line_starts_ms[li] for li in wh_first]
+        if len(mms_diffs) >= 6 and len(wh_diffs) >= 6:
+            mms_med = float(np.median(np.array(mms_diffs, dtype=np.float64)))
+            wh_med = float(np.median(np.array(wh_diffs, dtype=np.float64)))
+            mms_res = sorted(abs(d - mms_med) for d in mms_diffs)
+            wh_res = sorted(abs(d - wh_med) for d in wh_diffs)
+            if mms_res[-3] > 3200 and wh_res[-3] < mms_res[-3] * 0.5:
+                use_forced = False
+
+    stamped: list[tuple[int, int]] = forced_spans if (use_forced and forced_spans is not None) else whisper_stamped
 
     aligned_lines: list[dict[str, object]] = []
     offsets: list[int] = []

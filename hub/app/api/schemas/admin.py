@@ -23,6 +23,7 @@ class QuotaOverridesIn(Schema):
     quota_download_gb: float | None = Field(None, ge=0, le=5000)
     quota_upload_gb: float | None = Field(None, ge=0, le=1000)
     quota_upload_files: int | None = Field(None, ge=0, le=100_000)
+    quota_tg_share_tracks: int | None = Field(None, ge=5, le=100)
 
 
 class QuotaSummaryOut(Schema):
@@ -34,6 +35,7 @@ class QuotaSummaryOut(Schema):
     upload_gb_limit: float = 0
     upload_files_used: int = 0
     upload_files_limit: int = 0
+    tg_share_tracks_limit: int = 10
     overrides: QuotaOverridesIn = QuotaOverridesIn()
 
 

@@ -72,6 +72,12 @@ export function QuotaMetersList({ q, compact }: { q: QuotaSummaryOut; compact?: 
         unit="ГБ"
         extra={`${q.upload_files_used}${q.upload_files_limit ? ` / ${q.upload_files_limit}` : ''} шт.`}
       />
+      {typeof q.tg_share_tracks_limit === 'number' && (
+        <div className="flex items-baseline justify-between gap-2 text-xs">
+          <span className="text-muted">Треков за раз в Telegram</span>
+          <span className="tabular-nums font-medium text-fg">до {q.tg_share_tracks_limit} тр.</span>
+        </div>
+      )}
     </div>
   );
 }

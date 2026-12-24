@@ -134,8 +134,8 @@ function persistWave() {
           mode: session.mode,
           tagFilter: session.tagFilter,
           usingReserve: session.usingReserve,
-          refs: Array.from(session.refs),
-          songs: Array.from(session.songs),
+          refs: Array.from(session.refs).slice(-600),
+          songs: Array.from(session.songs).slice(-600),
           pending: [...session.inFlight, ...session.pending],
         }),
       );

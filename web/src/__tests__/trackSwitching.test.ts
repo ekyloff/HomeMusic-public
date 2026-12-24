@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   confirmManual: vi.fn(() => Promise.resolve({ ok: true })),
   listenApi: vi.fn(),
   warmArtists: vi.fn(() => Promise.resolve()),
+  fileReplaced: vi.fn(),
   pauseHeard: vi.fn(),
   reachable: true,
   recheckHub: vi.fn(() => Promise.resolve(true)),
@@ -29,7 +30,8 @@ vi.mock('../api/client', () => ({
   },
   errorMessage: (e: unknown) => (e instanceof Error ? e.message : String(e)),
   isAbort: (e: unknown) => e instanceof DOMException && e.name === 'AbortError',
-  listenStreamUrl: (ref: string) => `/api/listen/stream?ref=${encodeURIComponent(ref)}`,
+  listenStreamUrl: (ref: string, _play?: unknown, v?: string | null) =>
+    `/api/listen/stream?ref=${encodeURIComponent(ref)}${v ? `&v=${encodeURIComponent(v)}` : ''}`,
 }));
 
 vi.mock('../lib/events', () => ({
@@ -72,6 +74,7 @@ vi.mock('../lib/heard', () => ({
   cancelEarlySkipHeard: () => {},
   commitHeardTrack: () => Promise.resolve(false),
   dropHeard: () => Promise.resolve(),
+  fileReplaced: mocks.fileReplaced,
   heardAudioUrl: () => undefined,
   heardCacheEnabled: () => true,
   heardInfo: () => null,
@@ -125,6 +128,7 @@ class FakeAudio extends EventTarget {
   error: MediaError | null = null;
   buffered = { length: 0, end: () => 0 };
   playCalls = 0;
+  removedSrcCount = 0;
 
   constructor() {
     super();
@@ -136,7 +140,10 @@ class FakeAudio extends EventTarget {
   }
 
   removeAttribute(name: string) {
-    if (name === 'src') this.src = '';
+    if (name === 'src') {
+      this.src = '';
+      this.removedSrcCount++;
+    }
   }
 
   load() {
@@ -182,6 +189,7 @@ describe('track switching races, manual queue and pause during transition', () =
     mocks.releaseManual.mockReset();
     mocks.releaseManual.mockResolvedValue({ ok: true });
     mocks.listenApi.mockReset();
+    mocks.fileReplaced.mockReset();
     mocks.pauseHeard.mockReset();
     mocks.reachable = true;
     mocks.recheckHub.mockReset();
@@ -193,7 +201,7 @@ describe('track switching races, manual queue and pause during transition', () =
 
     vi.stubGlobal('Audio', FakeAudio);
     vi.stubGlobal('HTMLMediaElement', { HAVE_NOTHING: 0, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 });
-    vi.stubGlobal('MediaError', { MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
+    vi.stubGlobal('MediaError', { MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
     vi.stubGlobal('window', {
       location: { href: 'http://localhost/#/', origin: 'http://localhost', hash: '#/' },
       addEventListener: () => {},
@@ -420,5 +428,78 @@ function asFakeAudio(el: HTMLAudioElement | null): FakeAudio {
     expect(mocks.recheckHub).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(stateMod.getListenState().track?.ref).toBe('dz:20'));
     expect(mocks.toast).not.toHaveBeenCalled();
+  });
+
+  it('detaches old audio buffer, clears stale queue file uid, and cache-busts stream URL on fileTaken (.opus -> .mp3 replacement)', async () => {
+    const lspTrack = {
+      ref: 'ym:24614877',
+      library_track_id: 5677,
+      title: 'Синее',
+      artist: 'ЛСП',
+      duration_s: 210,
+      file: {
+        uid: '4cb77115-old-opus',
+        source: 'youtube',
+        codec: 'opus',
+        bitrate_kbps: 92,
+        sounds_like_kbps: null,
+        loudness_lufs: null,
+        sample_peak: null,
+        music_start_ms: null,
+        music_end_ms: null,
+        bpm: null,
+        musical_key: null,
+      },
+    };
+    mocks.listenApi
+      .mockResolvedValueOnce({ kind: 'library', track_id: 5677, stream_url: '/api/listen/stream?ref=lib%3A5677', file_uid: '4cb77115-old-opus' })
+      .mockResolvedValueOnce({ kind: 'library', track_id: 5677, stream_url: '/api/listen/stream?ref=lib%3A5677', file_uid: '54bcf76f-new-mp3' });
+
+    listenMod.listen(lspTrack, [lspTrack], 'album', 'album');
+    const deckA = asFakeAudio(stateMod.rt.audio);
+    const oldSrc = deckA.src;
+    expect(oldSrc).toContain('/api/listen/stream?ref=lib%3A5677&v=4cb77115-old-opus');
+    deckA.emitReadyAndPlay();
+    await Promise.resolve();
+
+    // User opens FindFile preview (pausing main deck) and commits replacement
+    listenMod.pause();
+    listenMod.fileTaken(5677, { ref: 'ym:24614877', autoplay: true });
+
+    expect(mocks.fileReplaced).toHaveBeenCalledWith({ ref: 'ym:24614877', library_track_id: 5677 });
+    expect(deckA.removedSrcCount).toBeGreaterThanOrEqual(1);
+    expect(stateMod.getListenState().track?.file).toBeNull();
+    expect(stateMod.getListenState().queue[0].file).toBeNull();
+    expect(deckA.src).not.toBe(oldSrc);
+    expect(deckA.src).toContain('/api/listen/stream?ref=lib%3A5677&v=');
+    expect(deckA.src).not.toContain('4cb77115-old-opus');
+    expect(deckA.paused).toBe(false);
+
+    deckA.emitReadyAndPlay();
+    await vi.waitFor(() => expect(stateMod.getListenState().info?.file_uid).toBe('54bcf76f-new-mp3'));
+    expect(stateMod.getListenState().phase).toBe('playing');
+  });
+
+  it('recovers once from mid-stream MEDIA_ERR_NETWORK on /api/listen/stream with fresh=1 and bumped v before failing', async () => {
+    const track = { ...makeTrack(77), library_track_id: 77 };
+    listenMod.listen(track, [track], 'liked', 'liked');
+    const deckA = asFakeAudio(stateMod.rt.audio);
+    deckA.emitReadyAndPlay();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    deckA.currentTime = 35.6;
+    deckA.error = { code: 2, message: 'PipelineStatus::PIPELINE_ERROR_NETWORK' } as MediaError;
+    deckA.dispatchEvent(new Event('error'));
+
+    expect(stateMod.getListenState().phase).toBe('loading');
+    expect(deckA.removedSrcCount).toBeGreaterThanOrEqual(1);
+    expect(deckA.src).toContain('fresh=1');
+    expect(deckA.src).toContain('v=');
+    expect(stateMod.rt.pendingSeek).toBe(35.6);
+
+    // If the fresh retry also fails with MEDIA_ERR_NETWORK, it stops cleanly without an infinite retry loop
+    deckA.dispatchEvent(new Event('error'));
+    expect(stateMod.getListenState().phase).toBe('error');
   });
 });

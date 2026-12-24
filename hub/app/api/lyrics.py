@@ -14,9 +14,20 @@ from app.ai import llm
 from app.auth import admin_user, current_user, require_perm
 from app.config import get_settings
 from app.db import get_session, session_scope
+from app.jobs import vocal_align
 from app.jobs.queue import notify
 from app.library.files import main_of
-from app.lyrics import archive, bg_translate, reading, service, similarity, sources_extra, translate, translations
+from app.lyrics import (
+    archive,
+    bg_translate,
+    passport,
+    reading,
+    service,
+    similarity,
+    sources_extra,
+    translate,
+    translations,
+)
 from app.lyrics.providers import TITLES
 from app.lyrics.reading import Reading
 from app.mixes import embedder
@@ -53,16 +64,24 @@ class LyricsLine(Schema):
     bg: list[LyricsBg] | None = None  # timed background vocals belonging to this line
 
 
+class SourceOut(Schema):
+    id: str
+    title: str
+
+
 class LyricsOut(Schema):
     track_id: int | None = None  # None: the track is not in the Hub's library (no lyrics for it)
     variant_id: int | None = None
     kind: LyricsKind = "none"
     source: str | None = None
     source_title: str | None = None
+    text_sources: list[SourceOut] = []
     lines: list[LyricsLine] | None = None
     plain: str | None = None
     offset_ms: int = 0
     pinned: bool = False
+    text_pinned: bool = False
+    auto_v2: bool = False
     reading: Reading | None = None  # how the text is read, for a Japanese, Chinese or Korean one
 
 
@@ -116,6 +135,7 @@ class SettingsIn(Schema):
     sources: list[SourceIn]
     retry_days: int = 7
     on_add: bool = True
+    auto_v2: bool | None = None
 
 
 class SourceSwitchOut(Schema):
@@ -136,15 +156,21 @@ class SettingsOut(Schema):
     sources: list[SourceSwitchOut]  # in the order they are asked
     retry_days: int
     on_add: bool
+    auto_v2: bool = False
     stats: dict[str, int]
 
 
-def _out(row: Lyrics) -> LyricsOut:
+async def _out(s: AsyncSession, row: Lyrics, *, auto_v2: bool = False) -> LyricsOut:
     text = translations.source_lines(row)
-    return LyricsOut(track_id=row.track_id, variant_id=row.variant_id, kind=row.kind, source=row.source,
-                     source_title=_source_title(row.source) if row.source else None,
-                     lines=row.lines_json, plain=row.plain, offset_ms=row.offset_ms, pinned=row.pinned,
-                     reading=reading.of(text, translate.detect("\n".join(text))) if text else None)
+    srcs = await passport.text_sources_of(s, row)
+    return LyricsOut(
+        track_id=row.track_id, variant_id=row.variant_id, kind=row.kind, source=row.source,
+        source_title=_source_title(row.source) if row.source else None,
+        text_sources=[SourceOut(id=x.id, title=x.title) for x in srcs],
+        lines=row.lines_json, plain=row.plain, offset_ms=row.offset_ms,
+        pinned=row.pinned, text_pinned=bool(row.text_pinned), auto_v2=auto_v2,
+        reading=reading.of(text, translate.detect("\n".join(text))) if text else None,
+    )
 
 
 async def _own(s: AsyncSession, track_id: int) -> Track:
@@ -163,8 +189,10 @@ async def get(nd_song_id: str | None = None, ref: str | None = None, user: User 
     if track is None:
         return LyricsOut()
     row = await service.ensure(s, track)
+    auto_v2 = bool((await service.get_settings_row(s)).get("auto_v2"))
+    out = await _out(s, row, auto_v2=auto_v2)
     await s.commit()
-    return _out(row)
+    return out
 
 
 @router.get("/search", response_model=list[LyricsHitOut])
@@ -205,11 +233,6 @@ async def variants(track_id: int, user: User = Depends(current_user),
     return [VariantOut(variant_id=v.id, source=v.source, source_title=_source_title(v.source), kind=v.kind,
                        preview=_preview_variant(v), date=v.created_at.date().isoformat(), parent_id=v.parent_id,
                        coverage=(v.details or {}).get("coverage")) for v in rows]
-
-
-class SourceOut(Schema):
-    id: str
-    title: str
 
 
 class ProbeOut(Schema):
@@ -262,8 +285,10 @@ async def choose(body: ChooseIn, user: User = Depends(require_perm("edit_lyrics"
             row = await service.choose(s, await _own(s, body.track_id), body.source, variant_id=body.variant_id)
     except LookupError as e:
         raise HTTPException(404, str(e)) from e
+    auto_v2 = bool((await service.get_settings_row(s)).get("auto_v2"))
+    out = await _out(s, row, auto_v2=auto_v2)
     await s.commit()
-    return _out(row)
+    return out
 
 
 @router.post("/manual", response_model=LyricsOut)
@@ -276,10 +301,13 @@ async def save_manual(body: ManualLyricsIn, user: User = Depends(require_perm("e
             row = await service.save_manual(s, track, body.text, user_id=user.id)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
+    auto_v2 = bool((await service.get_settings_row(s)).get("auto_v2"))
+    await vocal_align.enqueue_realign(s, track.id)
+    out = await _out(s, row, auto_v2=auto_v2)
     await s.commit()
     vocal.request_wake()
     bg_translate.request_wake()
-    return _out(row)
+    return out
 
 
 class ResetIn(Schema):
@@ -289,13 +317,18 @@ class ResetIn(Schema):
 @router.post("/reset", response_model=LyricsOut)
 async def reset(body: ResetIn, user: User = Depends(require_perm("edit_lyrics")),
                 s: AsyncSession = Depends(get_session, scope="function")):
-    """Forget the choice made by hand («no lyrics for this track», another source's text) and look for the text
-    again, as for a new track."""
+    """Forget manual overrides or stale AI timing layers, re-probe sources, and queue fresh GPU vocal alignment."""
     track = await _own(s, body.track_id)
     with audit.as_actor("user", user_id=user.id):
         row = await service.ensure(s, track, force=True)
+    auto_v2 = bool((await service.get_settings_row(s)).get("auto_v2"))
+    if row.kind != "none":
+        await vocal_align.enqueue_realign(s, track.id)
+    out = await _out(s, row, auto_v2=auto_v2)
     await s.commit()
-    return _out(row)
+    vocal.request_wake()
+    bg_translate.request_wake()
+    return out
 
 
 @router.post("/offset", response_model=LyricsOut)
@@ -317,8 +350,98 @@ async def offset(body: OffsetIn, user: User = Depends(require_perm("edit_lyrics"
                 kind="lyrics.offset",
                 diff={"offset_ms": [prev, body.offset_ms]},
             )
+    auto_v2 = bool((await service.get_settings_row(s)).get("auto_v2"))
+    out = await _out(s, row, auto_v2=auto_v2)
     await s.commit()
-    return _out(row)
+    return out
+
+
+class PassportDiffOut(Schema):
+    before: str
+    after: str
+
+
+class PassportStepOut(Schema):
+    key: str
+    title: str
+    detail: str
+    tone: passport.StepTone = "clean"
+    sources: list[SourceOut] = []
+    removed_lines: list[str] = []
+    diffs: list[PassportDiffOut] = []
+
+
+class PassportEventOut(Schema):
+    id: int
+    at: datetime
+    actor: str
+    reason: str
+
+
+class LyricsPassportOut(Schema):
+    track_id: int
+    kind: LyricsKind = "none"
+    is_manual: bool = False
+    source: str | None = None
+    source_title: str = "—"
+    text_sources: list[SourceOut] = []
+    checked_sources_count: int = 0
+    rejected_clusters_count: int = 0
+    timing_source: str | None = None
+    timing_source_title: str | None = None
+    timing_layers_count: int = 0
+    vocal_match: float | None = None
+    drift_iqr_ms: int | None = None
+    offset_ms: int = 0
+    has_duet_bg: bool = False
+    line_count: int = 0
+    steps: list[PassportStepOut] = []
+    events: list[PassportEventOut] = []
+
+
+@router.get("/passport", response_model=LyricsPassportOut)
+async def get_passport(
+    track_id: int,
+    lang: str = "ru",
+    user: User = Depends(current_user),
+    s: AsyncSession = Depends(get_session, scope="function"),
+) -> LyricsPassportOut:
+    """Provenance summary and factual 5-stage processing timeline for a track's active lyrics."""
+    track = await _own(s, track_id)
+    safe_lang = lang if lang in translate.LANGS else "ru"
+    p = await passport.build_passport(s, track, lang=safe_lang)
+    await s.commit()
+    return LyricsPassportOut(
+        track_id=p.track_id,
+        kind=p.kind,
+        is_manual=p.is_manual,
+        source=p.source,
+        source_title=p.source_title,
+        text_sources=[SourceOut(id=x.id, title=x.title) for x in p.text_sources],
+        checked_sources_count=p.checked_sources_count,
+        rejected_clusters_count=p.rejected_clusters_count,
+        timing_source=p.timing_source,
+        timing_source_title=p.timing_source_title,
+        timing_layers_count=p.timing_layers_count,
+        vocal_match=p.vocal_match,
+        drift_iqr_ms=p.drift_iqr_ms,
+        offset_ms=p.offset_ms,
+        has_duet_bg=p.has_duet_bg,
+        line_count=p.line_count,
+        steps=[
+            PassportStepOut(
+                key=st.key,
+                title=st.title,
+                detail=st.detail,
+                tone=st.tone,
+                sources=[SourceOut(id=x.id, title=x.title) for x in st.sources],
+                removed_lines=st.removed_lines,
+                diffs=[PassportDiffOut(before=d.before, after=d.after) for d in st.diffs],
+            )
+            for st in p.steps
+        ],
+        events=[PassportEventOut(id=ev.id, at=ev.at, actor=ev.actor, reason=ev.reason) for ev in p.events],
+    )
 
 
 class TranslationOut(Schema):
@@ -497,6 +620,7 @@ async def _settings_out(s: AsyncSession) -> SettingsOut:
         sources=[SourceSwitchOut(**x, title=TITLES[x["id"]], unavailable=unavail.get(x["id"])) for x in v["sources"]],
         retry_days=v["retry_days"],
         on_add=v["on_add"],
+        auto_v2=bool(v.get("auto_v2", False)),
         stats=await service.stats(s),
     )
 

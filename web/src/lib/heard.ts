@@ -49,6 +49,7 @@ interface QueueItem {
   uid: string | null;
   committed: boolean;
   track?: HeardTrackMeta;
+  cancelled?: boolean;
 }
 
 const isCommitted = (h: HeardTrack): boolean => h.committed !== false;
@@ -59,9 +60,7 @@ const queue: QueueItem[] = [];
 const protectedLookahead = new Set<string>();
 let running = false;
 let activeFetch: AbortController | null = null;
-let activeRef: string | null = null;
-let activeCommitted = false;
-let activeTrackMeta: HeardTrackMeta | undefined;
+let activeItem: QueueItem | null = null;
 let pausedUntil = 0;
 let resumeTimer: number | undefined;
 let skipSweepTimer: number | undefined;
@@ -258,12 +257,16 @@ export function cancelEarlySkipHeard(ref: string, libraryId?: number | null) {
 export function scheduleEarlySkipHeard(ref: string, libraryId?: number | null, delayMs = SKIP_GRACE_MS) {
   for (let i = queue.length - 1; i >= 0; i--) {
     if (!queue[i].committed && (queue[i].ref === ref || queue[i].alias === ref)) {
+      queue[i].cancelled = true;
       queue.splice(i, 1);
     }
   }
-  if (activeRef === ref && activeFetch && !activeCommitted) {
-    const inFlightCommitted = queue.some((q) => q.ref === ref && q.committed);
-    if (!inFlightCommitted) activeFetch.abort();
+  if (activeItem && (activeItem.ref === ref || activeItem.alias === ref) && activeFetch && !activeItem.committed) {
+    const inFlightCommitted = queue.some((q) => q.ref === activeItem!.ref && q.committed);
+    if (!inFlightCommitted) {
+      activeItem.cancelled = true;
+      activeFetch.abort();
+    }
   }
   const h = resolveCanonical(ref, libraryId);
   if (!h || isCommitted(h)) return;
@@ -303,7 +306,7 @@ export function prefetchHeardAhead(upcoming: readonly { track: ListenTrack; ref:
         if (existing.pendingDeleteAt != null) cancelEarlySkipHeard(ref, track.library_track_id);
         continue;
       }
-      if (queue.some((q) => q.ref === ref) || activeRef === ref) continue;
+      if (queue.some((q) => q.ref === ref) || activeItem?.ref === ref) continue;
       const { like, songId } = likeTargetOf(track, ref);
       queue.push({ ref, alias: track.ref, like, songId, uid: uidOf(track.file), committed: false, track: toHeardMeta(track) });
     }
@@ -326,6 +329,16 @@ export async function commitHeardTrack(
   const meta = toHeardMeta(track);
 
   if (opts.waveCopy && opts.waveCopy.blob.size > 0) {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].ref === ref || queue[i].alias === track.ref) {
+        queue[i].cancelled = true;
+        queue.splice(i, 1);
+      }
+    }
+    if (activeItem && (activeItem.ref === ref || activeItem.alias === track.ref)) {
+      activeItem.cancelled = true;
+      activeFetch?.abort();
+    }
     const { blob, type = 'audio/ogg', info } = opts.waveCopy;
     await writeFile('heard', ref, blob);
     releaseAudioBlob('heard', ref);
@@ -365,9 +378,10 @@ export async function commitHeardTrack(
     return true;
   }
 
-  if (activeRef === ref) {
-    activeCommitted = true;
-    activeTrackMeta = meta;
+  if (activeItem?.ref === ref) {
+    activeItem.committed = true;
+    activeItem.track = meta;
+    activeItem.cancelled = false;
     return true;
   }
   const queued = queue.find((q) => q.ref === ref);
@@ -399,7 +413,7 @@ export function noteHeard(
       void heardDb.run((db) => db.put('tracks', next)).catch((e) => console.debug('heard store write failed', e));
       return;
     }
-    if (!now || isKeptRef(ref) || isKeptRef(alias) || queue.some((q) => q.ref === ref)) return;
+    if (!now || isKeptRef(ref) || isKeptRef(alias) || queue.some((q) => q.ref === ref) || activeItem?.ref === ref) return;
     queue.push({ ref, alias, like, songId, uid: uidOf(file), committed: false });
     scheduleResume(WAIT_MS);
   });
@@ -440,20 +454,17 @@ async function pump() {
       const commitIdx = queue.findIndex((item) => item.committed);
       const [q] = queue.splice(commitIdx >= 0 ? commitIdx : 0, 1);
       if (!q) break;
-      if (isKeptRef(q.ref) || isKeptRef(q.alias)) continue;
+      if (q.cancelled || isKeptRef(q.ref) || isKeptRef(q.alias)) continue;
       const ctl = new AbortController();
       activeFetch = ctl;
-      activeRef = q.ref;
-      activeCommitted = q.committed;
-      activeTrackMeta = q.track;
+      activeItem = q;
       try {
         await fetchOne(q, ctl.signal);
       } catch (e) {
-        if (ctl.signal.aborted && Date.now() < pausedUntil) {
-          const merged = { ...q, committed: q.committed || activeCommitted, track: activeTrackMeta ?? q.track };
-          if ((merged.committed || protectedLookahead.has(merged.ref)) && !queue.some((item) => item.ref === merged.ref)) {
-            if (merged.committed) queue.unshift(merged);
-            else queue.push(merged);
+        if (ctl.signal.aborted && !q.cancelled && Date.now() < pausedUntil) {
+          if ((q.committed || protectedLookahead.has(q.ref)) && !queue.some((item) => item.ref === q.ref)) {
+            if (q.committed) queue.unshift(q);
+            else queue.push(q);
           }
           scheduleResume();
           break;
@@ -462,13 +473,11 @@ async function pump() {
           queue.length = 0;
           break;
         }
-        console.info('heard: not kept', q.ref, e);
+        if (!q.cancelled) console.info('heard: not kept', q.ref, e);
       } finally {
         if (activeFetch === ctl) {
           activeFetch = null;
-          activeRef = null;
-          activeCommitted = false;
-          activeTrackMeta = undefined;
+          activeItem = null;
         }
       }
     }
@@ -479,7 +488,8 @@ async function pump() {
 
 async function fetchOne(q: QueueItem, signal: AbortSignal) {
   const info = await api.listen(q.ref, signal, undefined, true);
-  const res = await hubFetch(`${listenStreamUrl(q.ref)}&q=mobile`, {
+  // `X-HomeMusic-Prefetch`: no listen of its own (the Hub counts a stream as one)
+  const res = await hubFetch(`${listenStreamUrl(q.ref, undefined, info.file_uid)}&q=mobile`, {
     signal,
     background: true,
     credentials: 'include',
@@ -492,17 +502,18 @@ async function fetchOne(q: QueueItem, signal: AbortSignal) {
   const type = res.headers.get('content-type') || 'audio/mpeg';
   const audioRef = res.headers.get('x-homemusic-audio-ref');
   await writeFile('heard', q.ref, blob);
-  if (signal.aborted) {
+  if (signal.aborted || q.cancelled) {
     await removeFile('heard', q.ref).catch((e) => console.debug('heard: abort cleanup failed', e));
     signal.throwIfAborted();
+    return;
   }
   releaseAudioBlob('heard', q.ref);
   const existing = index.get(q.ref);
-  const promotedWhileInFlight = q.committed || activeCommitted || (existing ? isCommitted(existing) : false);
+  const promotedWhileInFlight = q.committed || (existing ? isCommitted(existing) : false);
   const h: HeardTrack = {
     ref: q.ref,
     alias: q.alias,
-    info: { ...info, audio_ref: audioRef },
+    info: { ...info, audio_ref: audioRef ?? info.audio_ref },
     like: q.like,
     songId: q.songId,
     size: blob.size,
@@ -510,7 +521,7 @@ async function fetchOne(q: QueueItem, signal: AbortSignal) {
     at: Date.now(),
     committed: promotedWhileInFlight,
     pendingDeleteAt: null,
-    track: activeTrackMeta ?? q.track,
+    track: q.track ?? existing?.track,
   };
   await heardDb.run((db) => db.put('tracks', h));
   const before = byAlias.get(q.alias);
@@ -570,9 +581,29 @@ async function drop(ref: string) {
   }
 }
 
+function matchesReplacedTrack(ref: string, alias: string, track: { ref?: string | null; library_track_id?: number | null }): boolean {
+  const libRef = track.library_track_id != null ? `lib:${track.library_track_id}` : null;
+  return Boolean(
+    (track.ref && (ref === track.ref || alias === track.ref))
+    || (libRef && (ref === libRef || alias === libRef)),
+  );
+}
+
+/** The file of a track was put another in its place: its copy here goes (the next listen fetches the new one). */
 function heardFileReplaced(track: { ref?: string | null; library_track_id?: number | null }) {
-  const refs = Array.from(index.values()).filter((h) => h.ref === track.ref || h.alias === track.ref
-    || (track.library_track_id != null && h.ref === `lib:${track.library_track_id}`)).map((h) => h.ref);
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (matchesReplacedTrack(queue[i].ref, queue[i].alias, track)) {
+      queue[i].cancelled = true;
+      queue.splice(i, 1);
+    }
+  }
+  if (activeItem && matchesReplacedTrack(activeItem.ref, activeItem.alias, track)) {
+    activeItem.cancelled = true;
+    activeFetch?.abort();
+  }
+  const refs = Array.from(index.values())
+    .filter((h) => matchesReplacedTrack(h.ref, h.alias, track))
+    .map((h) => h.ref);
   if (!refs.length) return;
   void Promise.all(refs.map(drop)).then(emit);
 }
@@ -592,11 +623,10 @@ export async function clearHeard() {
     window.clearTimeout(skipSweepTimer);
     skipSweepTimer = undefined;
   }
+  if (activeItem) activeItem.cancelled = true;
   activeFetch?.abort();
   activeFetch = null;
-  activeRef = null;
-  activeCommitted = false;
-  activeTrackMeta = undefined;
+  activeItem = null;
   index.clear();
   byAlias.clear();
   queue.length = 0;

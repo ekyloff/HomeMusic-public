@@ -10,6 +10,7 @@ import { next, prev, hasNext, toggle, useListen } from '../lib/listen';
 import { isUpload } from '../lib/listenTrack';
 import { Link, navigate } from '../lib/router';
 import { Icon } from './Icon';
+import { LikeButton } from './LikeButton';
 import { ConnectStatusBar } from './PlaybackDevices';
 import { tracksWord } from '../lib/format';
 import { Cover, cx, iconButtonClass } from './ui';
@@ -117,6 +118,16 @@ export function MiniPlayer() {
           <Link to="/player" overlay className="flex min-w-0 flex-1 items-center gap-3" title="Открыть плеер">
             {head}
           </Link>
+          {!isUpload(track) && (
+            <LikeButton
+              trackId={info?.track_id ?? track.library_track_id}
+              songId={info?.nd_song_id ?? track.nd_song_id}
+              refId={track.ref}
+              title={track.title}
+              data={{ ...track }}
+              size={20}
+            />
+          )}
           <button
             type="button"
             onClick={toggle}

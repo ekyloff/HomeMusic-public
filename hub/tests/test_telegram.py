@@ -54,6 +54,12 @@ class FakeBot:
     async def send_message(self, **kw):
         self.state.setdefault("messages", []).append(kw)
 
+    async def send_photo(self, **kw):
+        self.state.setdefault("photos", []).append(kw)
+
+    async def send_media_group(self, **kw):
+        self.state.setdefault("media_groups", []).append(kw)
+
     async def answer_callback_query(self, **kw):
         self.state.setdefault("callback_answers", []).append(kw)
 
@@ -143,7 +149,7 @@ async def test_link_send_and_disconnect(env):
     c, state = env["client"], env["state"]
     await add_track(env["music"], "nd1")
     assert (await c.get("/api/telegram")).json() == {
-        "configured": True, "ready": False, "bot_username": "my_music_bot", "chat_name": None, "with_lyrics": False}
+        "configured": True, "ready": False, "bot_username": "my_music_bot", "chat_name": None, "with_lyrics": False, "max_tracks": 100}
     assert (await c.post("/api/telegram/send", json={"nd_song_id": "nd1"})).status_code == 409
 
     state["updates"] = [message(7, text="/start")]
@@ -454,3 +460,62 @@ async def test_prepare_audio_never_sends_opus_or_ogg_to_telegram(monkeypatch, tm
     big_flac.write_bytes(b"\0" * 2048)
     path, is_light = await _prepare_audio(big_flac, 5)
     assert path.suffix == ".m4a" and is_light is True and calls == ["aac"]
+
+
+async def test_send_album_endpoint_and_per_user_quota(env):
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.matching.normalize import fingerprint
+    from app.models.accounts import User
+    from app.models.library import Album
+
+    c, state, music = env["client"], env["state"], env["music"]
+    await pair(c, state, 42, first_name="Алён", username="alen")
+
+    album_dir = music / "library" / "Кино" / "Группа крови"
+    album_dir.mkdir(parents=True, exist_ok=True)
+    track_ids: list[int] = []
+    async with session_scope() as s:
+        alb = Album(uid=str(uuid.uuid4()), title="Группа крови", album_artist="Кино", year=1988)
+        s.add(alb)
+        await s.flush()
+        album_id = alb.id
+        for idx in range(1, 7):
+            rel = f"Кино/Группа крови/{idx:02d}.mp3"
+            (music / "library" / rel).write_bytes(b"\0" * 1024)
+            tr = filed_track(
+                uid=str(uuid.uuid4()),
+                path=rel,
+                nd_song_id=f"nd-alb-{idx}",
+                artist="Кино",
+                title=f"Песня {idx}",
+                album="Группа крови",
+                album_id=alb.id,
+                track_no=idx,
+                duration_s=200,
+                fingerprint=fingerprint("Кино", f"Песня {idx}"),
+            )
+            s.add(tr)
+            await s.flush()
+            track_ids.append(tr.id)
+
+        adm = (await s.execute(select(User))).scalar_one()
+        adm.quota_tg_share_tracks = 5
+
+    assert (await c.get("/api/telegram")).json()["max_tracks"] == 5
+
+    # Exceeding per-user quota (6 > 5) returns 400
+    too_many = await c.post("/api/telegram/send-album", json={"album_ref": f"lib:{album_id}", "track_ids": track_ids})
+    assert too_many.status_code == 400 and "5" in too_many.json()["detail"]
+
+    # Raising quota to 15 via DB/admin allows all 6 tracks
+    async with session_scope() as s:
+        adm = (await s.execute(select(User))).scalar_one()
+        adm.quota_tg_share_tracks = 15
+
+    assert (await c.get("/api/telegram")).json()["max_tracks"] == 15
+    ok = await c.post("/api/telegram/send-album", json={"album_ref": f"lib:{album_id}", "track_ids": track_ids})
+    assert ok.status_code == 200, ok.text
+    assert ok.json() == {"ok": True, "name": "Кино — Группа крови", "tracks_sent": 6, "light": False}
+    assert len(state["media_groups"]) == 1 and len(state["media_groups"][0]["media"]) == 6

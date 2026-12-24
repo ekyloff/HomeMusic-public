@@ -38,6 +38,7 @@ from app.library.owned import annotate_tracks
 from app.matching.normalize import fingerprint
 from app.mixes import build as builder
 from app.mixes import taste_select
+from app.mixes.build_order import _take
 from app.mixes.candidates import Cand
 from app.mixes.core import PRIORITY_MIX, WEEKLY, save_weekly
 from app.mixes.resolve import resolve_hits
@@ -160,7 +161,7 @@ async def pick(p: Profile, cands: list[Cand], *, known_artists: set[str], past: 
         out.append(c)
     out.sort(key=lambda c: -c.score)
     stats["rejected"], stats["kept"], stats["candidates"] = rejected, len(out), len(cands)
-    picked = builder.order(builder._take(out, SIZE, {}, 1), vectors)
+    picked = builder.order(_take(out, SIZE, {}, 1), vectors)
     stats["fans"] = [fans.get(c.track.artist_ref) if c.track.artist_ref else None for c in picked]
     return picked
 

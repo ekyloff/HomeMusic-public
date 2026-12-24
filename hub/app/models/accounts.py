@@ -42,6 +42,7 @@ class User(Base):
     quota_download_gb: Mapped[float | None] = mapped_column(Float)
     quota_upload_gb: Mapped[float | None] = mapped_column(Float)
     quota_upload_files: Mapped[int | None] = mapped_column(Integer)
+    quota_tg_share_tracks: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     # the confirmed email the account registered with (lower case): sign-in by it, too
     email: Mapped[str | None] = mapped_column(String(320), unique=True)

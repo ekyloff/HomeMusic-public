@@ -117,7 +117,6 @@ export function watchManualQueue() {
   const onVisible = () => { if (document.visibilityState === 'visible') fetchQueue(); };
   const offChanged = hubEvents.on('playback_queue', () => void refreshManualQueue());
   const offReconnect = hubEvents.on('reconnect', fetchQueue);
-  const offPing = hubEvents.on('ping', () => void refreshManualQueue());
   const offReach = onHubReach((reachable) => {
     renderManualQueue();
     if (reachable) fetchQueue();
@@ -141,7 +140,6 @@ export function watchManualQueue() {
   return () => {
     offChanged();
     offReconnect();
-    offPing();
     offReach();
     document.removeEventListener('visibilitychange', onVisible);
   };

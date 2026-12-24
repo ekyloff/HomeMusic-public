@@ -16,11 +16,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import re
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import exists, select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,21 +30,53 @@ from app.db import session_scope
 from app.events import bus
 from app.library import versions
 from app.library.layout import library_abs
-from app.lyrics import archive, parse, translate
+from app.lyrics import archive, judge, parse, translate
+from app.lyrics import service as lyrics_service
 from app.mixes import embedder
 from app.models.base import utcnow
-from app.models.library import SongTrack, Track, TrackAudioAnalysis, TrackFile
-from app.models.lyrics import Lyrics, LyricsVariant
-from app.models.tidy import TidyProposal
+from app.models.library import Track, TrackAudioAnalysis, TrackFile
+from app.models.lyrics import Lyrics
 from app.tidy import audio_status, kind_common, kinds, vocal_match
 from app.tidy.scan_subjects import albums_of, track_show, with_open_proposal
+from app.vocal_repair import (
+    SINGLE_MUTE_MIN_CONFIDENCE,
+    TRUNCATED_DURATION_TOL_S,
+    filter_censor_hits,
+    fmt_clock,
+    is_intentional_cut,
+    matches_catalog_duration,
+    repair_falsely_trimmed_karaoke,
+    trim_phrase,
+    trim_where,
+    words_to_lines,
+)
+
+__all__ = [
+    "CURRENT_ALIGNER_VER",
+    "SINGLE_MUTE_MIN_CONFIDENCE",
+    "TRUNCATED_DURATION_TOL_S",
+    "VocalRequest",
+    "analyze_track_file",
+    "apply_vocal_result",
+    "is_intentional_cut",
+    "loop",
+    "matches_catalog_duration",
+    "prepare_vocal_request",
+    "process_batch",
+    "repair_falsely_trimmed_karaoke",
+    "request_wake",
+    "wake",
+    "words_to_lines",
+]
 
 log = logging.getLogger(__name__)
 
 VOCAL_INSTRUMENTAL_MAX = 0.04
+CURRENT_ALIGNER_VER = 3
 MIN_WHISPER_WORDS = 20
 WRONG_LYRICS_MAX_MATCH = 0.25
 ALIGN_MIN_MATCH = 0.55
+AUTO_V2_ALIGN_MIN_MATCH = 0.42
 MANUAL_ALIGN_MIN_MATCH = 0.35
 SYNCED_UPGRADE_MIN_MATCH = 0.65
 OFFSET_MIN_APPLY_MS = 200
@@ -53,87 +84,7 @@ OFFSET_MAX_APPLY_MS = 30_000
 TIMING_DRIFT_IQR_MS = 1200
 TRUNCATED_MIN_DROPPED_LINES = 4
 TRUNCATED_MIN_DROPPED_RATIO = 0.25
-TRUNCATED_DURATION_TOL_S = 8.0
-SINGLE_MUTE_MIN_CONFIDENCE = 0.85
 REFRESH = timedelta(days=180)
-_INTENTIONAL_CUT_RE = re.compile(
-    r"\b(?:cut|short(?:\s+ver(?:sion)?)?|tv\s*size|tv\s*ver(?:sion)?|radio\s*edit|single\s*edit"
-    r"|edit|snippet|preview|intro|outro|interlude|skit|demo|teaser|excerpt|abridged|sped\s*up|tiktok)\b"
-    r"|(?:обрез\w*|коротк\w*|укороч\w*|интро|аутро|сниппет|отрывок|фрагмент|радио[\s-]*верси\w*)",
-    re.I,
-)
-
-
-def is_intentional_cut(title: str, version: str | None = None, label: str | None = None) -> bool:
-    """True when the track's title, version tag, or song-version label already marks it as a cut/short/edit."""
-    return any(bool(part and _INTENTIONAL_CUT_RE.search(part)) for part in (title, version, label))
-
-
-def matches_catalog_duration(track: Track) -> bool:
-    """True when the track's actual file duration agrees with its catalog duration within `±8 s` (full-length)."""
-    cat = track.catalog if isinstance(track.catalog, dict) else {}
-    cat_dur = cat.get("duration_s")
-    if isinstance(cat_dur, (int, float)) and cat_dur > 0 and track.duration_s and track.duration_s > 0:
-        return abs(float(track.duration_s) - float(cat_dur)) <= TRUNCATED_DURATION_TOL_S
-    return False
-
-
-def _filter_censor_hits(hits: list[embedder.VocalCensorHit]) -> list[embedder.VocalCensorHit]:
-    """Filter noisy single low-confidence mute dips while keeping all bleeps, multi-hit cuts, and crisp single mutes."""
-    if not hits:
-        return []
-    if len(hits) >= 2 or any(h.kind == "bleep" for h in hits):
-        return list(hits)
-    return [h for h in hits if float(h.confidence) >= SINGLE_MUTE_MIN_CONFIDENCE]
-
-
-def _trim_where(start_n: int, end_n: int) -> str:
-    if start_n > 0 and end_n > 0:
-        return "начало и конец"
-    if start_n > 0:
-        return "начало"
-    return "конец"
-
-
-def _trim_phrase(start_n: int, end_n: int) -> str:
-    if start_n > 0 and end_n > 0:
-        return "обрезаны начало и конец"
-    if start_n > 0:
-        return "обрезано начало"
-    return "обрезан конец"
-
-
-def words_to_lines(words: list[embedder.VocalWord]) -> list[dict[str, object]]:
-    """Group Whisper word timestamps into readable karaoke lines (break on >= 1.2s pause or ~9 words)."""
-    if not words:
-        return []
-    lines: list[dict[str, object]] = []
-    buf: list[embedder.VocalWord] = []
-
-    def flush() -> None:
-        if not buf:
-            return
-        lines.append({
-            "t": buf[0].start_ms,
-            "text": " ".join(w.w for w in buf),
-            "words": [
-                {"t": w.start_ms, "end": w.end_ms, "text": f"{w.w} " if i < len(buf) - 1 else w.w}
-                for i, w in enumerate(buf)
-            ],
-        })
-        buf.clear()
-
-    for w in words:
-        if buf and (w.start_ms - buf[-1].end_ms >= 1200 or len(buf) >= 9):
-            flush()
-        buf.append(w)
-    flush()
-    return lines
-
-
-def _clock(ms: int) -> str:
-    sec = max(0, ms // 1000)
-    return f"{sec // 60}:{sec % 60:02d}"
 
 
 @dataclass(frozen=True)
@@ -155,15 +106,30 @@ class VocalRequest:
 
 
 async def prepare_vocal_request(s: AsyncSession, track: Track, file: TrackFile) -> VocalRequest:
-    """Gather track/lyrics inputs inside a short DB session before calling the remote embedder."""
+    """Gather track/lyrics inputs inside a short DB session before calling the remote embedder.
+    When `auto_v2` is active, run ad-stripping, clustering, and uncensoring FIRST so `MMS_FA` aligns clean words."""
     lyr = await s.get(Lyrics, track.id)
     has_lyrics = lyr is not None and lyr.kind != "none"
-    lines = kind_common.text_lines(lyr) if has_lyrics else []
-    line_starts = (
-        [int(ln.get("t") or 0) for ln in (lyr.lines_json or [])]
-        if has_lyrics and lyr is not None and lyr.kind in ("synced", "word") and lyr.lines_json
-        else None
-    )
+    auto_v2 = bool((await lyrics_service.get_settings_row(s)).get("auto_v2"))
+    lines: list[str] = []
+    line_starts: list[int] | None = None
+    if has_lyrics and auto_v2:
+        pre_sel = await judge.judge_track(s, track.id, file_uid=file.uid)
+        if pre_sel.text is not None and pre_sel.text.lines_text:
+            lines = list(pre_sel.text.lines_text)
+            if pre_sel.lines_json and len(pre_sel.lines_json) == len(lines):
+                cal_off = int(pre_sel.offset_ms or 0)
+                line_starts = [
+                    max(0, int(raw_t) + cal_off) if isinstance((raw_t := ln.get("t")), (int, float)) else 0
+                    for ln in pre_sel.lines_json
+                ]
+    if not lines and has_lyrics:
+        lines = kind_common.text_lines(lyr)
+        line_starts = (
+            [int(ln.get("t") or 0) for ln in (lyr.lines_json or [])]
+            if lyr is not None and lyr.kind in ("synced", "word") and lyr.lines_json
+            else None
+        )
     lhash = kind_common.text_hash(lyr) if has_lyrics else None
     langs = translate.languages("\n".join(lines)) if lines else []
     lang_hint = langs[0] if len(langs) == 1 else None
@@ -248,33 +214,25 @@ async def apply_vocal_result(
     now = utcnow()
     raw_transcript = words_to_lines(res.words)
     transcript_lines = [ln for ln in raw_transcript if not vocal_match.is_hallucination_line(str(ln.get("text") or ""))]
-    filtered_hits = _filter_censor_hits(res.censor_hits)
+    filtered_hits = filter_censor_hits(res.censor_hits)
     censor_dicts: list[dict[str, object]] = [
         {"at_ms": h.at_ms, "end_ms": h.end_ms, "word": h.word, "kind": h.kind, "confidence": float(h.confidence)}
         for h in filtered_hits
     ]
     stmt = insert(TrackAudioAnalysis).values(
-        file_uid=file.uid,
-        track_id=track.id,
-        vocal_ratio=float(res.vocal_ratio),
-        language=res.language,
-        transcript_json=transcript_lines,
-        lyrics_hash=lhash,
+        file_uid=file.uid, track_id=track.id, vocal_ratio=float(res.vocal_ratio), language=res.language,
+        transcript_json=transcript_lines, lyrics_hash=lhash,
         lyrics_match_ratio=float(res.match_ratio) if res.match_ratio is not None else None,
-        suggested_offset_ms=res.suggested_offset_ms,
-        censor_hits_json=censor_dicts,
-        checked_at=now,
+        suggested_offset_ms=res.suggested_offset_ms, censor_hits_json=censor_dicts,
+        aligner_ver=CURRENT_ALIGNER_VER, checked_at=now,
     ).on_conflict_do_update(
         index_elements=[TrackAudioAnalysis.file_uid],
         set_={
-            "vocal_ratio": float(res.vocal_ratio),
-            "language": res.language,
-            "transcript_json": transcript_lines,
-            "lyrics_hash": lhash,
+            "vocal_ratio": float(res.vocal_ratio), "language": res.language,
+            "transcript_json": transcript_lines, "lyrics_hash": lhash,
             "lyrics_match_ratio": float(res.match_ratio) if res.match_ratio is not None else None,
-            "suggested_offset_ms": res.suggested_offset_ms,
-            "censor_hits_json": censor_dicts,
-            "checked_at": now,
+            "suggested_offset_ms": res.suggested_offset_ms, "censor_hits_json": censor_dicts,
+            "aligner_ver": CURRENT_ALIGNER_VER, "checked_at": now,
         },
     )
     await s.execute(stmt)
@@ -327,11 +285,51 @@ async def apply_vocal_result(
 
     # 3. Existing lyrics verified against vocals.
     elif has_lyrics and lyr is not None:
+        auto_v2 = bool((await lyrics_service.get_settings_row(s)).get("auto_v2"))
         mratio = float(res.match_ratio) if res.match_ratio is not None else None
-        is_manual = lyr.source == archive.MANUAL_SOURCE
-        min_match = MANUAL_ALIGN_MIN_MATCH if is_manual else ALIGN_MIN_MATCH
+        is_manual = lyr.source == archive.MANUAL_SOURCE or bool(lyr.text_pinned)
+        min_match = MANUAL_ALIGN_MIN_MATCH if is_manual else (AUTO_V2_ALIGN_MIN_MATCH if auto_v2 else ALIGN_MIN_MATCH)
         if mratio is not None and mratio >= min_match:
-            if (not lyr.pinned or is_manual) and lyr.source not in ("aligned", "whisper"):
+            full_length = matches_catalog_duration(track)
+            if auto_v2:
+                # Single v2 conveyor path: archive `aligned` candidate layer (unless falsely trimmed on a full track),
+                # then let `judge_track` score it honestly against all human layers at step 7 below.
+                if res.trimmed and res.aligned_lines and not full_length and not is_manual:
+                    where = trim_where(res.trimmed_start_lines, res.trimmed_end_lines)
+                    pct = round(mratio * 100)
+                    diff_key = "lyrics_source" if lyr.kind == "word" else "lyrics_kind"
+                    await _activate_aligned(
+                        s, track, lyr, res, mratio,
+                        diff={diff_key: [lyr.source if lyr.kind == "word" else lyr.kind, "aligned" if lyr.kind == "word" else "word"]},
+                        reason=(
+                            f"Обнаружена обрезанная версия ({where}): оставлено {res.kept_lines} из "
+                            f"{res.total_lines} строк и синхронизировано по словам (совпадение {pct}%)"
+                        ),
+                        extra_details={
+                            "trimmed": True,
+                            "kept_lines": res.kept_lines,
+                            "total_lines": res.total_lines,
+                            "trimmed_start_lines": res.trimmed_start_lines,
+                            "trimmed_end_lines": res.trimmed_end_lines,
+                        },
+                    )
+                elif res.aligned_lines and not (res.trimmed and full_length):
+                    parent = await archive.selected(s, lyr)
+                    await archive.keep(
+                        s,
+                        track.id,
+                        "aligned",
+                        "word",
+                        res.aligned_lines,
+                        parse.plain_of(res.aligned_lines, "\n".join(req.lines) if req.lines else lyr.plain),
+                        parent_id=parent.id if parent else None,
+                        details={
+                            "match_ratio": round(mratio, 4),
+                            "from_kind": lyr.kind,
+                            "forced": bool(res.forced_aligned),
+                        },
+                    )
+            elif (not lyr.pinned or is_manual) and lyr.source not in ("aligned", "whisper"):
                 iqr = res.offset_iqr_ms
                 off = res.suggested_offset_ms
                 non_uniform = iqr is not None and iqr >= TIMING_DRIFT_IQR_MS
@@ -340,10 +338,8 @@ async def apply_vocal_result(
                 can_upgrade = bool(res.aligned_lines) and (res.forced_aligned or mratio >= SYNCED_UPGRADE_MIN_MATCH)
                 pct = round(mratio * 100)
 
-                # 3.0 Cut/shortened version -> trim lyrics ONLY when file is genuinely shorter than catalog duration.
-                full_length = matches_catalog_duration(track)
-                if res.trimmed and res.aligned_lines and not full_length:
-                    where = _trim_where(res.trimmed_start_lines, res.trimmed_end_lines)
+                if res.trimmed and res.aligned_lines and not full_length and not is_manual:
+                    where = trim_where(res.trimmed_start_lines, res.trimmed_end_lines)
                     diff_key = "lyrics_source" if lyr.kind == "word" else "lyrics_kind"
                     diff_was = lyr.source if lyr.kind == "word" else lyr.kind
                     diff_to = "aligned" if lyr.kind == "word" else "word"
@@ -462,7 +458,7 @@ async def apply_vocal_result(
         if ("track", track.id) not in busy_cens:
             albums = await albums_of(s, [track])
             places = ", ".join(
-                f"{_clock(h.at_ms)} («{h.word}», {'бип' if h.kind == 'bleep' else 'тишина'})"
+                f"{fmt_clock(h.at_ms)} («{h.word}», {'бип' if h.kind == 'bleep' else 'тишина'})"
                 for h in filtered_hits[:4]
             )
             created_cens = await kinds.offer(
@@ -499,7 +495,7 @@ async def apply_vocal_result(
             busy_trunc = await with_open_proposal(s, kind="truncated_audio", track_ids={track.id})
             if ("track", track.id) not in busy_trunc:
                 albums = await albums_of(s, [track])
-                phrase = _trim_phrase(res.trimmed_start_lines, res.trimmed_end_lines)
+                phrase = trim_phrase(res.trimmed_start_lines, res.trimmed_end_lines)
                 await kinds.offer(
                     s,
                     kind="truncated_audio",
@@ -523,68 +519,43 @@ async def apply_vocal_result(
                     ),
                 )
 
+    if lyr is not None and lyr.kind != "none":
+        await judge.sync_track_layers(s, track.id, file_uid=file.uid)
+        if bool((await lyrics_service.get_settings_row(s)).get("auto_v2")):
+            cur_parent = await archive.selected(s, lyr)
+            is_trimmed_cut = bool(cur_parent and isinstance(cur_parent.details, dict) and cur_parent.details.get("trimmed"))
+            if not is_trimmed_cut:
+                was_kind, was_src, was_off = lyr.kind, lyr.source, lyr.offset_ms
+                keep_manual_pin = lyr.source == archive.MANUAL_SOURCE or bool(lyr.text_pinned)
+                sel = await judge.judge_track(s, track.id, file_uid=file.uid)
+                if sel.kind != "none":
+                    variant = await judge.apply_selection_to_row(s, lyr, sel)
+                    if keep_manual_pin:
+                        lyr.pinned = True
+                        lyr.text_pinned = True
+                    if (lyr.kind, lyr.source, lyr.offset_ms) != (was_kind, was_src, was_off):
+                        audit.record(
+                            s,
+                            "track",
+                            track.id,
+                            category="lyrics",
+                            kind="lyrics.updated",
+                            diff={"lyrics_kind": [was_kind, lyr.kind]},
+                            meta={"source": lyr.source, "kind": lyr.kind, "offset_ms": lyr.offset_ms, "auto_v2": True},
+                            reason=sel.reason,
+                            actor_kind="ai",
+                            actor_label="Vocal Judge v2",
+                            ref_type="lyrics_variant" if variant else None,
+                            ref_id=variant.id if variant else None,
+                        )
+                        bus.broadcast("audio_intel", {"track_id": track.id, "lyrics_updated": True})
+
     if tags_dirty:
         await s.flush()
         await tags.sync(s, [track.id])
     row = await s.get(TrackAudioAnalysis, file.uid)
     assert row is not None
     return row
-
-
-async def repair_falsely_trimmed_karaoke(s: AsyncSession) -> tuple[int, int]:
-    """Safely restore full parent lyrics on full-length tracks whose karaoke was falsely truncated by chorus jumps,
-    and drop stale `truncated_audio` proposals on tracks whose duration matches the catalog (`±8 s`).
-
-    Returns `(repaired_lyrics_count, dropped_truncated_proposals)`.
-    """
-    repaired = 0
-    rows = (await s.execute(
-        select(Lyrics, LyricsVariant, Track)
-        .join(LyricsVariant, LyricsVariant.id == Lyrics.variant_id)
-        .join(Track, Track.id == Lyrics.track_id)
-        .where(
-            LyricsVariant.details["trimmed"].as_boolean().is_(True),
-            LyricsVariant.parent_id.is_not(None),
-            Lyrics.pinned.is_(False),
-        )
-    )).all()
-    candidates = [(lyr, variant, track) for lyr, variant, track in rows if matches_catalog_duration(track)]
-    if candidates:
-        cand_tids = list({track.id for _, _, track in candidates})
-        parent_ids = list({variant.parent_id for _, variant, _ in candidates if variant.parent_id is not None})
-        labels: dict[int, str | None] = {}
-        for start in range(0, len(cand_tids), 500):
-            labels.update((await s.execute(select(SongTrack.track_id, SongTrack.label).where(SongTrack.track_id.in_(cand_tids[start : start + 500])))).all())
-        parents: dict[int, LyricsVariant] = {}
-        for start in range(0, len(parent_ids), 500):
-            for pv in await s.scalars(select(LyricsVariant).where(LyricsVariant.id.in_(parent_ids[start : start + 500]))):
-                parents[pv.id] = pv
-        for lyr, variant, track in candidates:
-            if is_intentional_cut(track.title, track.version, labels.get(track.id)):
-                continue
-            parent = parents.get(variant.parent_id) if variant.parent_id is not None else None
-            if parent is None or parent.track_id != track.id:
-                continue
-            archive.activate(lyr, parent)
-            audit.record(
-                s, "track", track.id, category="lyrics", kind="lyrics.repaired",
-                diff={"variant_id": [variant.id, parent.id]}, meta={"repaired_from_trimmed": True, "duration_s": track.duration_s},
-                reason="Восстановлен полный текст караоке (ошибочная обрезка на полноразмерном треке)",
-                actor_kind="rule", actor_label="Правило · Наведение порядка", ref_type="lyrics_variant", ref_id=parent.id,
-            )
-            repaired += 1
-    dropped = 0
-    trunc_rows = (await s.execute(
-        select(TidyProposal, Track).join(Track, Track.id == TidyProposal.subject_id)
-        .where(TidyProposal.kind == "truncated_audio", TidyProposal.state == "open")
-    )).all()
-    for prop, track in trunc_rows:
-        if matches_catalog_duration(track):
-            await s.delete(prop)
-            dropped += 1
-    if repaired or dropped:
-        await s.flush()
-    return repaired, dropped
 
 
 async def analyze_track_file(s: AsyncSession, track: Track, file: TrackFile,
@@ -630,13 +601,18 @@ async def process_batch(limit: int = 16) -> int:
         return 0
     now = utcnow()
     stale = now - REFRESH
-    already = exists(
-        select(TrackAudioAnalysis.file_uid).where(
-            TrackAudioAnalysis.file_uid == TrackFile.uid,
-            TrackAudioAnalysis.checked_at > stale,
-        )
-    )
     async with session_scope() as s:
+        auto_v2 = bool((await lyrics_service.get_settings_row(s)).get("auto_v2"))
+        already = exists(
+            select(TrackAudioAnalysis.file_uid).where(
+                TrackAudioAnalysis.file_uid == TrackFile.uid,
+                TrackAudioAnalysis.checked_at > stale,
+                *(
+                    [or_(TrackAudioAnalysis.aligner_ver >= CURRENT_ALIGNER_VER, Lyrics.kind.is_(None), Lyrics.kind.in_(("word", "none")))]
+                    if auto_v2 else []
+                ),
+            )
+        )
         rows = (await s.execute(
             select(Track.id, TrackFile.id)
             .join(TrackFile, (TrackFile.track_id == Track.id) & TrackFile.main.is_(True))

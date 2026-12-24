@@ -127,6 +127,10 @@ A copy of another file than the track's now (`file_uid`), or in a format this br
 
 The player prepares a selected track while the current one plays and switches the audio and queue together. See [ADR 0003](docs/adr/0003-prepare-playback-before-switching-tracks.md).
 
+## Lyrics & vocal karaoke
+
+Song words (`lyric_texts`) and karaoke timestamp layers (`lyric_timings`) are stored separately from raw provider snapshots (`lyrics_variants`, `lyrics_source_reads`) and materialized onto `lyrics` for instant player reads (`app/lyrics/judge.py`). Incoming provider and manual texts are stripped of watermarks, URLs, and non-repeated edge promos at ingest (`app/lyrics/clean.py`). Censor-masked variants (`***`) cluster with uncensored providers (`>= 92.5%` similarity), upgrading the canonical text and grafting clean words onto timed syllable spans. Every timing layer is scored on CPU against stored Whisper word timestamps (`track_audio_analyses.transcript_json`) for uniform offset and internal drift (`IQR`), while tracks lacking healthy word-level karaoke are aligned against the isolated vocal stem on GPU via `MMS_FA` (`app/vocal.py`, `aligner_ver = 2`). Manual text edits freeze words (`text_pinned`) without blocking GPU karaoke alignment, and the admin Shadow Stand (`/lyrics-lab`, `app/lyrics/lab.py`) previews «Before / After» karaoke on real library tracks before global rollout (`auto_v2`).
+
 ## Where a file comes from
 
 The sources are asked one after another (`Services.provider_order`): **Yandex Music** first — the official file,

@@ -2,9 +2,13 @@ import { useSeekAim } from '../lib/seek';
 import { knownLyrics, knownTranslation, loadLyrics, putLyrics, putTranslation, useRememberedLyrics } from '../lib/trackLyrics';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, errorMessage } from '../api/client';
+import { hubEvents } from '../lib/events';
+import { queryClient } from '../lib/queryClient';
 import { getListenState, seek, useListen } from '../lib/listen';
+import { useDesktop } from '../lib/desktop';
+import { useDocumentVisible } from '../lib/visibility';
 import { translationKey } from '../lib/offline';
-import { KIND_LABEL, activeLine, breakAt, isAfterLastLine, meaningfulTranslation, setLyricsLook, setTranslatePrefs, useLyricsLook, useTranslatePrefs, type LyricsLine, type LyricsLook, type LyricsOut, type LyricsReading, type LyricsTranslation, type LyricsTranslators, type TranslatePrefs } from '../lib/lyrics';
+import { activeLine, breakAt, isAfterLastLine, meaningfulTranslation, useLyricsLook, useTranslatePrefs, type LyricsLine, type LyricsOut, type LyricsTranslation } from '../lib/lyrics';
 import { livePlaybackMs } from '../lib/karaokeClock';
 import { attempt, toast } from '../lib/ui';
 import { copyText } from '../lib/share';
@@ -20,38 +24,33 @@ import { TidyMarkButton } from './TidyMark';
 import { Icon, type IconName } from './Icon';
 import { BackgroundVocals, InterludeDots, KaraokeWords } from './LyricsKaraoke';
 import { AimedLine } from './SeekLine';
-import { LyricsVariants } from './LyricsVariants';
-import { ServiceBadge } from './ServiceBadge';
-import { Button, Checkbox, IconButton, Sheet, Spinner, cx } from './ui';
+import { LyricsConsensusBadge, LyricsInspectorSheet, type LyricsSheetTab } from './LyricsInspectorSheet';
+import { Button, Spinner, cx } from './ui';
 
-const STEP_MS = 250;
 const HOLD_MS = 4000; // after the user scrolls the text themselves it stays where they left it this long
 
-/** The lyrics of the playing track in the full player: the line that is sung is lit and kept in the middle, a
- * click on a line seeks to it; where the source times the words they light up one by one. The text comes from the
- * Hub's database (found on the first open, then at once). Under it: where it is from, a shift of the timings for
- * a text that runs early or late; a click on where it is from opens «Другой вариант» — another source's text or,
- * there too, «this track has no lyrics» (out of the way: it is not «hide»; the mic button of the player hides). A
- * text switched off comes back with «Вернуть текст». */
-function ActiveWords({ line, ms, playing, clock, offset }: {
+function ActiveWords({ line, ms, playing, visible, clock, offset }: {
   line: LyricsLine;
   ms: number;
   playing: boolean;
+  visible: boolean;
   clock: { current: { pos: number; at: number } };
   offset: number;
 }) {
+  const desktop = useDesktop();
   const [frame, setFrame] = useState(ms);
   useEffect(() => {
-    if (!playing) return;
-    let raf = 0;
+    if (!playing || !visible) return;
+    let raf = 0, last = 0;
+    const step = desktop ? 0 : 33;
     const tick = (now: number) => {
-      setFrame(livePlaybackMs(clock.current, now) - offset);
+      if (now - last >= step) { last = now; setFrame(livePlaybackMs(clock.current, now) - offset); }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [clock, offset, playing]);
-  return <KaraokeWords line={line} ms={playing && Math.abs(frame - ms) < 600 ? frame : ms} />;
+  }, [clock, desktop, offset, playing, visible]);
+  return <KaraokeWords line={line} ms={playing && visible && Math.abs(frame - ms) < 600 ? frame : ms} />;
 }
 
 export function Lyrics({ refId, songId, showControls = true }: { refId: string; songId?: string | null; showControls?: boolean }) {
@@ -78,22 +77,20 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
     setShown(have);
     setLoading(!have);
   }
-  const [picking, setPicking] = useState<false | 'list' | 'manual'>(false);
+  const [sheetTab, setSheetTab] = useState<LyricsSheetTab | null>(null);
   const [lineMenu, setLineMenu] = useState<LyricFocusState | null>(null);
   const { pressing, pressProps } = useLyricLinePress(setLineMenu);
   // the translation: asked for when it is on, for this text, in the listener's language (lib/lyrics.ts)
   const prefs = useTranslatePrefs();
   const [tr, setTr] = useState<LyricsTranslation | null>(null);
-  const [trSince, setTrSince] = useState<number | null>(null);
+  const [trBusy, setTrBusy] = useState(false);
   const [trError, setTrError] = useState<string | null>(null);
   const [forced, setForced] = useState<number | null>(null); // «translate anyway» of this track
-  const [trOpen, setTrOpen] = useState(false);
   const look = useLyricsLook();
-  const [lookOpen, setLookOpen] = useState(false);
   const [holding, setHolding] = useState(false); // the listener is scrolling the text themselves
-  const [trElapsed, setTrElapsed] = useState(0);
   const position = useListen((s) => s.position);
   const playing = useListen((s) => s.phase === 'playing');
+  const visible = useDocumentVisible();
   // where the song is from the first frame: a text opened again (the player hidden and shown) is not drawn at its
   // start first
   const [ms, setMs] = useState(() => getListenState().position * 1000);
@@ -129,6 +126,19 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
     };
   }, [refId, songId]);
 
+  const activeTrackId = data?.track_id ?? null;
+  useEffect(() => {
+    if (activeTrackId === null) return;
+    return hubEvents.on('audio_intel', (ev) => {
+      if (!ev.lyrics_updated || ev.track_id !== activeTrackId) return;
+      void api.lyrics({ nd_song_id: songId ?? null, ref: refId }).then((fresh) => {
+        setShown(fresh);
+        putLyrics(refId, songId, fresh);
+        void queryClient.invalidateQueries({ queryKey: ['system', 'lyrics-passport', activeTrackId] });
+      }).catch((e) => console.debug('live lyrics refresh failed', e));
+    });
+  }, [activeTrackId, refId, songId]);
+
   // the player reports the position a few times a second: between the reports the clock runs on its own
   useEffect(() => {
     clock.current = { pos: position, at: performance.now() };
@@ -136,7 +146,7 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
   const timed = !!data?.lines?.length;
   const wordy = data?.kind === 'word';
   useEffect(() => {
-    if (!playing || !timed) return;
+    if (!playing || !timed || !visible) return;
     let raf = 0;
     let last = 0;
     const tick = (now: number) => {
@@ -149,7 +159,7 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [playing, timed, wordy]);
+  }, [playing, timed, visible, wordy]);
 
   const lines = useMemo<LyricsLine[]>(() => data?.lines ?? [], [data]);
   // what «Наведение порядка» offers for the text: each line it is about, by its place (while it still reads so)
@@ -237,8 +247,7 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
     setPrevTrReqKey(trReqKey);
     setTr(null);
     setTrError(null);
-    setTrElapsed(0);
-    setTrSince(null);
+    setTrBusy(false);
   }
   useEffect(() => {
     if (!prefs.on || trackId === null || !textKey || textKey.startsWith('none')) return;
@@ -250,7 +259,7 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
     queueMicrotask(() => {
       if (!alive) return;
       if (kept) setTr(kept);
-      else setTrSince(performance.now());
+      else setTrBusy(true);
     });
     api.lyricsTranslation(trackId, prefs.lang, skipList, forced === trackId, variantId)
       .then((r) => {
@@ -258,16 +267,11 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
         if (alive) setTr(r);
       })
       .catch((e) => alive && !kept && setTrError(errorMessage(e))) // offline: the kept one stays
-      .finally(() => alive && setTrSince(null));
+      .finally(() => alive && setTrBusy(false));
     return () => {
       alive = false;
     };
   }, [prefs.on, prefs.lang, skipKey, trackId, textKey, variantId, forced]);
-  useEffect(() => {
-    if (trSince === null) return;
-    const t = window.setInterval(() => setTrElapsed(Math.round((performance.now() - trSince) / 1000)), 1000);
-    return () => window.clearInterval(t);
-  }, [trSince]);
   const tl = tr?.status === 'ready' ? tr.lines : null;
   const replace = prefs.mode === 'replace';
   const plainLines = useMemo(() => (data?.plain ?? '').split('\n'), [data?.plain]);
@@ -276,6 +280,30 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
   const copyLyrics = async (text: string, okMsg: string) => {
     if (await copyText(text)) toast(okMsg, 'success');
     else toast('Не удалось скопировать', 'error');
+  };
+
+  const reportWrongLyrics = () => {
+    if (data?.track_id == null) return;
+    openReportTrack({
+      track_id: data.track_id,
+      title: playingTrack?.title ?? 'Трек',
+      artist: playingTrack?.artist,
+      defaultReason: 'wrong_lyrics',
+    });
+  };
+
+  const saveTranslatedLine = async (index: number, nextText: string): Promise<boolean> => {
+    if (!data?.track_id || !tr || tr.status !== 'ready') return false;
+    if (nextText === (tr.lines[index] ?? '').trim()) return true;
+    const updated = await attempt(() =>
+      api.lyricsTranslationLine(data.track_id!, prefs.lang, index, nextText, variantId),
+    );
+    if (!updated) return false;
+    setTrError(null);
+    setTr(updated);
+    putTranslation(translationKey(data.track_id, prefs.lang, prefs.skip, variantId), updated);
+    toast('Перевод строки сохранён', 'success');
+    return true;
   };
 
   const buildMenuEntries = (index: number): LyricFocusEntry[] => {
@@ -329,68 +357,39 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
     return <div className="grid h-full place-items-center text-center text-sm text-muted">Текст пока недоступен</div>;
 
   const footer = (
-    <div className="flex shrink-0 flex-wrap items-center justify-center gap-x-1 gap-y-1 pt-2 text-xs text-muted lg:justify-start lg:pl-3">
-      {/* where the text is from: a click looks for another variant (staff with edit_lyrics only) */}
-      {data.kind !== 'none' && (
-        canEditLyrics ? (
-          <button type="button" onClick={() => setPicking('list')} title="Другой вариант текста" className="rounded-full px-3 py-1.5 hover:bg-fg/10 hover:text-fg">
-            <ServiceBadge service={data.source} label={data.source_title} /> · {KIND_LABEL[data.kind]}
+    <div className="flex shrink-0 items-center justify-between gap-2 pt-2 text-xs text-muted lg:px-2">
+      {data.kind !== 'none' ? (
+        <LyricsConsensusBadge data={data} onClick={() => setSheetTab('history')} />
+      ) : (
+        <span />
+      )}
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        {fixes.size > 0 && (
+          <button
+            type="button"
+            aria-pressed={shownPreview}
+            onClick={() => setPreview((x) => !x)}
+            title="Показать текст таким, каким он станет после исправления"
+            className={cx('flex min-h-9 items-center gap-1.5 rounded-full px-3 py-1.5 font-semibold', shownPreview ? 'bg-ai text-bg' : 'bg-ai/15 text-ai hover:bg-ai/25')}
+          >
+            <Icon name="sparkle" size={13} filled stroke={0} />
+            Как будет
           </button>
-        ) : (
-          <span className="rounded-full px-3 py-1.5 text-muted">
-            <ServiceBadge service={data.source} label={data.source_title} /> · {KIND_LABEL[data.kind]}
-          </span>
-        )
-      )}
-      {canEditLyrics && timed && (
-        <span className="flex items-center" title="Если текст спешит или отстаёт">
-          <IconButton icon="minus" size={16} label="Текст раньше на четверть секунды" onClick={() => shift(-STEP_MS)} className="!h-8 !w-8 text-muted" />
-          <button type="button" onClick={() => shift(0)} className="min-w-14 text-center tabular-nums hover:text-fg" title="Сбросить сдвиг">
-            {offset ? `${offset > 0 ? '+' : '−'}${(Math.abs(offset) / 1000).toFixed(2)} с` : 'сдвиг'}
-          </button>
-          <IconButton icon="plus" size={16} label="Текст позже на четверть секунды" onClick={() => shift(STEP_MS)} className="!h-8 !w-8 text-muted" />
-        </span>
-      )}
-      {!canEditLyrics && data.track_id !== null && (
+        )}
         <button
           type="button"
-          onClick={() => openReportTrack({
-            track_id: data.track_id!,
-            title: playingTrack?.title ?? 'Трек',
-            artist: playingTrack?.artist,
-            defaultReason: 'wrong_lyrics',
-          })}
-          className="rounded-full px-3 py-1.5 hover:bg-fg/10 hover:text-fg"
+          onClick={() => setSheetTab('view')}
+          aria-label="Настройки текста и перевода"
+          title={trError ? `Перевод не удался: ${trError}` : trBusy ? 'Перевожу текст…' : 'Текст и перевод'}
+          className={cx(
+            'inline-flex min-h-9 min-w-9 items-center justify-center gap-1.5 rounded-full px-2.5 py-1.5 transition-colors hover:bg-fg/10 hover:text-fg',
+            trError ? 'text-warn' : 'text-muted',
+          )}
         >
-          Сообщить об ошибке
+          {trBusy && <Spinner size={13} />}
+          <Icon name="sliders" size={16} />
         </button>
-      )}
-      {data.kind !== 'none' && (
-        <button
-          type="button"
-          onClick={() => setTrOpen(true)}
-          title={trError ?? 'Перевод текста'}
-          className={cx('flex items-center gap-1.5 rounded-full px-3 py-1.5 hover:bg-fg/10 hover:text-fg', prefs.on && !trError && 'text-accent', trError && 'text-warn')}
-        >
-          {trSince !== null && <Spinner size={12} />}
-          {trSince !== null ? `Перевожу… ${trElapsed} с` : trError ? 'Перевод не удался' : prefs.on ? `Перевод: ${prefs.lang.toUpperCase()}` : 'Перевод'}
-        </button>
-      )}
-      {fixes.size > 0 && (
-        <button
-          type="button"
-          aria-pressed={shownPreview}
-          onClick={() => setPreview((x) => !x)}
-          title="Показать текст таким, каким он станет после исправления"
-          className={cx('flex items-center gap-1.5 rounded-full px-3 py-1.5 font-semibold', shownPreview ? 'bg-ai text-bg' : 'bg-ai/15 text-ai hover:bg-ai/25')}
-        >
-          <Icon name="sparkle" size={13} filled stroke={0} />
-          Как будет
-        </button>
-      )}
-      {data.kind !== 'none' && (
-        <IconButton icon="sliders" size={16} label="Вид текста" onClick={() => setLookOpen(true)} className="!h-8 !w-8 text-muted hover:text-fg" />
-      )}
+      </div>
     </div>
   );
   const blurStep = (i: number) =>
@@ -419,7 +418,7 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
               ) : (
                 <button
                   type="button"
-                  onClick={() => setPicking('manual')}
+                  onClick={() => setSheetTab('edit')}
                   className="inline-flex min-h-10 items-center justify-center gap-2 rounded-full bg-fg/12 px-5 text-sm font-semibold text-fg/95 backdrop-blur-md transition hover:bg-fg/18 active:scale-[0.98]"
                 >
                   <Icon name="edit" size={15} />
@@ -428,21 +427,18 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
               )}
               <button
                 type="button"
-                onClick={() => setPicking(data.pinned ? 'manual' : 'list')}
-                className="px-2 py-1 text-xs font-medium text-fg/55 transition hover:text-fg/90"
+                disabled={!data.pinned && restoring}
+                onClick={() => (data.pinned ? setSheetTab('edit') : void restore())}
+                className="inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-fg/55 transition hover:text-fg/90 disabled:opacity-50"
               >
-                {data.pinned ? 'или вставить свой текст' : 'Поискать в источниках'}
+                {!data.pinned && restoring && <Spinner size={12} />}
+                {data.pinned ? 'или вставить свой текст' : 'Поискать в источниках заново'}
               </button>
             </div>
           ) : data.track_id !== null ? (
             <button
               type="button"
-              onClick={() => openReportTrack({
-                track_id: data.track_id!,
-                title: playingTrack?.title ?? 'Трек',
-                artist: playingTrack?.artist,
-                defaultReason: 'wrong_lyrics',
-              })}
+              onClick={reportWrongLyrics}
               className="mt-1 rounded-full bg-fg/10 px-4 py-2 text-xs font-medium text-fg/75 transition hover:bg-fg/15 hover:text-fg"
             >
               Сообщить, что текст есть
@@ -498,7 +494,7 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
                         aiming ? (
                           <AimedLine line={ln} ms={now - offset} dim="text-accent/45" bright="text-accent" />
                         ) : (
-                          <ActiveWords line={ln} ms={now - offset} playing={playing} clock={clock} offset={offset} />
+                          <ActiveWords line={ln} ms={now - offset} playing={playing} visible={visible} clock={clock} offset={offset} />
                         )
                       ) : ruby?.[i]?.length ? (
                         <Ruby pieces={ruby[i]} />
@@ -571,39 +567,33 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
         </div>
       )}
       {showControls && footer}
-      {trOpen && data.track_id !== null && (
-        <TranslateSheet
-          trackId={data.track_id}
-          variantId={variantId}
+      {sheetTab !== null && data.track_id !== null && (
+        <LyricsInspectorSheet
+          tab={sheetTab}
+          onTabChange={setSheetTab}
+          onClose={() => setSheetTab(null)}
+          data={data}
+          onLyricsChanged={setData}
+          canEditLyrics={canEditLyrics}
+          onReportWrongLyrics={reportWrongLyrics}
+          look={look}
+          reading={reading}
+          timed={timed}
+          offsetMs={offset}
+          onShiftOffset={shift}
           prefs={prefs}
           tr={tr}
-          busy={trSince !== null}
-          error={trError}
-          original={timed ? lines.map((x) => x.text) : (data.plain ?? '').split('\n')}
-          onForce={() => setForced(data.track_id)}
-          onChanged={(r) => {
+          trBusy={trBusy}
+          trError={trError}
+          onForceTranslate={() => setForced(data.track_id)}
+          onTranslationChanged={(r) => {
             setTrError(null);
             setTr(r);
             if (data.track_id !== null) {
               putTranslation(translationKey(data.track_id, prefs.lang, prefs.skip, variantId), r);
             }
           }}
-          onClose={() => setTrOpen(false)}
-        />
-      )}
-      {lookOpen && <LookSheet look={look} reading={reading} timed={timed} onClose={() => setLookOpen(false)} />}
-      {picking && data.track_id !== null && (
-        <LyricsVariants
-          key={`${data.track_id}:${picking}`}
-          trackId={data.track_id}
-          current={variantId}
-          initialText={sourceLines.join('\n').trim()}
-          startManual={picking === 'manual'}
-          onClose={() => setPicking(false)}
-          onPicked={(r) => {
-            setData(r);
-            setPicking(false);
-          }}
+          initialManualText={sourceLines.join('\n').trim()}
         />
       )}
       {lineMenu && (
@@ -612,8 +602,14 @@ export function Lyrics({ refId, songId, showControls = true }: { refId: string; 
           line={(sourceLines[lineMenu.index] ?? '').trim()}
           reading={latin?.[lineMenu.index]?.trim() || undefined}
           translation={meaningfulTranslation(sourceLines[lineMenu.index], tl?.[lineMenu.index]) ?? undefined}
+          rawTranslation={tl?.[lineMenu.index]}
           timeMs={timed && lines[lineMenu.index] ? Math.max(0, lines[lineMenu.index].t + offset) : null}
           entries={buildMenuEntries(lineMenu.index)}
+          onSaveTranslation={
+            canEditLyrics && tl && (sourceLines[lineMenu.index] ?? '').trim()
+              ? (nextText) => saveTranslatedLine(lineMenu.index, nextText)
+              : undefined
+          }
           onClose={() => setLineMenu(null)}
         />
       )}
@@ -680,179 +676,5 @@ function Ruby({ pieces }: { pieces: [string, string | null][] }) {
         ),
       )}
     </>
-  );
-}
-
-const READING_NAME: Record<string, string> = { ja: 'японский', zh: 'китайский', ko: 'корейский' };
-
-/** «Вид текста»: things to try on and take off — how the text is read, the blur of the lines that are not sung, the
- * page's light, the whole screen. Kept in the browser; each is off until switched on. */
-function LookSheet({ look, reading, timed, onClose }: { look: LyricsLook; reading: LyricsReading | null; timed: boolean; onClose: () => void }) {
-  const row = 'flex items-center justify-between gap-3 py-2 text-sm';
-  const hint = 'block text-xs text-muted';
-  return (
-    <Sheet open onClose={onClose} title="Вид текста">
-      <div className="space-y-1">
-        <label className={cx(row, 'cursor-pointer')}>
-          <span>
-            Произношение латиницей
-            <span className={hint}>{reading ? `Под каждой строкой: этот текст — ${READING_NAME[reading.lang] ?? reading.lang}` : 'Для японских, китайских и корейских текстов; у этого его нет'}</span>
-          </span>
-          <Checkbox checked={look.reading} label="Произношение латиницей" onChange={(reading) => setLyricsLook({ reading })} />
-        </label>
-        <label className={cx(row, 'cursor-pointer')}>
-          <span>
-            Фуригана
-            <span className={hint}>Чтение над иероглифами в японских текстах{reading?.lang === 'ja' ? '' : ' — этот текст не японский'}</span>
-          </span>
-          <Checkbox checked={look.furigana} label="Фуригана" onChange={(furigana) => setLyricsLook({ furigana })} />
-        </label>
-        <label className={cx(row, 'cursor-pointer')}>
-          <span>
-            Размытие соседних строк
-            <span className={hint}>{timed ? 'Чем дальше строка от той, что звучит, тем сильнее; пока листаете — резко' : 'Работает в текстах с таймингами'}</span>
-          </span>
-          <Checkbox checked={look.blur} label="Размытие соседних строк" onChange={(blur) => setLyricsLook({ blur })} />
-        </label>
-      </div>
-    </Sheet>
-  );
-}
-
-const LANG_FALLBACK = [{ code: 'ru', title: 'Русский' }, { code: 'en', title: 'English' }];
-
-/** «Перевод»: on or off, the language, under the line or in its place, the languages the listener reads (songs in
- * them are left alone); for a translation that is made — who made it, «again» with another translator, and the
- * lines to correct by hand. The Hub shares translations of the same text across listeners. */
-function TranslateSheet({ trackId, variantId, prefs, tr, busy, error, original, onForce, onChanged, onClose }: {
-  trackId: number;
-  variantId?: number | null;
-  prefs: TranslatePrefs;
-  tr: LyricsTranslation | null;
-  busy: boolean;
-  error: string | null;
-  original: string[];
-  onForce: () => void;
-  onChanged: (r: LyricsTranslation) => void;
-  onClose: () => void;
-}) {
-  const [info, setInfo] = useState<LyricsTranslators | null>(null);
-  const [redoing, setRedoing] = useState(false);
-  const [editing, setEditing] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    api.lyricsTranslators().then((r) => alive && setInfo(r)).catch((e) => console.debug('lyrics translators load failed', e));
-    return () => {
-      alive = false;
-    };
-  }, []);
-  const langs = info?.langs ?? LANG_FALLBACK;
-  const name = (code?: string | null) => langs.find((l) => l.code === code)?.title ?? code ?? '';
-  const redo = async () => {
-    setRedoing(true);
-    const r = await attempt(() => api.lyricsRetranslate(trackId, prefs.lang, 'llm', variantId));
-    setRedoing(false);
-    if (r) onChanged(r);
-  };
-  const saveLine = async (index: number, text: string) => {
-    if (!tr || text.trim() === (tr.lines[index] ?? '')) return;
-    const r = await attempt(() => api.lyricsTranslationLine(trackId, prefs.lang, index, text, variantId));
-    if (r) onChanged(r);
-  };
-  const row = 'flex items-center justify-between gap-3 py-2 text-sm';
-
-  return (
-    <Sheet open onClose={onClose} title="Перевод текста">
-      <div className="space-y-1">
-        <label className={cx(row, 'cursor-pointer')}>
-          <span>Показывать перевод</span>
-          <Checkbox checked={prefs.on} label="Показывать перевод" onChange={(on) => setTranslatePrefs({ on })} />
-        </label>
-        <label className={row}>
-          <span>Переводить на</span>
-          <select className="input !w-44" value={prefs.lang} onChange={(e) => setTranslatePrefs({ lang: e.target.value, skip: prefs.skip.filter((x) => x !== e.target.value) })} aria-label="Язык перевода">
-            {langs.map((l) => (
-              <option key={l.code} value={l.code}>{l.title}</option>
-            ))}
-          </select>
-        </label>
-        <div className={row}>
-          <span>Где показывать</span>
-          <span className="flex rounded-full bg-fg/10 p-0.5 text-xs">
-            {(['below', 'replace'] as const).map((m) => (
-              <button key={m} type="button" onClick={() => setTranslatePrefs({ mode: m })} aria-pressed={prefs.mode === m} className={cx('rounded-full px-3 py-1.5', prefs.mode === m ? 'bg-fg text-bg' : 'text-muted')}>
-                {m === 'below' ? 'Под строкой' : 'Вместо оригинала'}
-              </button>
-            ))}
-          </span>
-        </div>
-
-        {prefs.on && (
-          <div className="rounded-xl bg-fg/5 px-3 py-2 text-sm" aria-live="polite">
-            {busy ? (
-              <span className="flex items-center gap-2 text-muted"><Spinner size={14} /> Перевожу — локальной модели на песню нужно до пары минут…</span>
-            ) : error ? (
-              <span className="text-warn">{error}</span>
-            ) : tr?.status === 'ready' ? (
-              <span className="text-muted">
-                Перевёл: <ServiceBadge service={tr.provider} label={tr.model || tr.provider_title} />
-                {tr.detected ? ` · с языка: ${name(tr.detected)}` : ''}
-                {tr.edited.length ? ` · исправлено строк: ${tr.edited.length}` : ''}
-              </span>
-            ) : tr?.status === 'same' || tr?.status === 'skipped' ? (
-              <span className="flex flex-wrap items-center justify-between gap-2 text-muted">
-                {tr.status === 'same' ? `Текст уже на этом языке (${name(tr.detected)}).` : `Язык песни — ${name(tr.detected)}: он в списке «не переводить».`}
-                <Button small onClick={onForce}>Перевести всё равно</Button>
-              </span>
-            ) : (
-              <span className="text-muted">У этого трека нет текста.</span>
-            )}
-          </div>
-        )}
-
-        <div className="pt-2">
-          <div className="pb-1.5 text-xs text-muted">Не переводить песни на языках, которые я читаю</div>
-          <div className="flex flex-wrap gap-1.5">
-            {langs.filter((l) => l.code !== prefs.lang).map((l) => {
-              const on = prefs.skip.includes(l.code);
-              return (
-                <button key={l.code} type="button" aria-pressed={on} onClick={() => setTranslatePrefs({ skip: on ? prefs.skip.filter((x) => x !== l.code) : [...prefs.skip, l.code] })} className={cx('rounded-full px-3 py-1 text-xs', on ? 'bg-accent text-on-accent' : 'bg-fg/10 text-muted hover:text-fg')}>
-                  {l.title}
-                </button>
-              );
-            })}
-          </div>
-          <p className="pt-1.5 text-[11px] text-dim">Язык песни Хаб определяет по буквам: японский, корейский, китайский, русский, украинский и английский.</p>
-        </div>
-
-        {prefs.on && tr?.status === 'ready' && (
-          <div className="space-y-2 border-t border-line/60 pt-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
-              {info?.llm && (
-                <Button small icon="refresh" busy={redoing} disabled={redoing} onClick={() => void redo()}>
-                  Перевести заново
-                </Button>
-              )}
-              <Button small icon="edit" onClick={() => setEditing((v) => !v)}>
-                {editing ? 'Скрыть правку' : 'Править строки'}
-              </Button>
-            </div>
-            {editing && (
-              <ul className="max-h-[45dvh] space-y-2 overflow-y-auto pr-1">
-                {original.map((src, i) =>
-                  src.trim() ? (
-                    <li key={`${i}:${tr.lines[i] ?? ''}`}>
-                      <div className="truncate text-xs text-muted">{src}</div>
-                      <input className={cx('input mt-0.5', tr.edited.includes(i) && '!border-accent')} defaultValue={tr.lines[i] ?? ''} aria-label={`Перевод строки: ${src}`} onBlur={(e) => void saveLine(i, e.target.value)} />
-                    </li>
-                  ) : null,
-                )}
-              </ul>
-            )}
-            {editing && <p className="text-[11px] text-dim">Строка сохраняется, когда вы уходите из поля. Правки видят все и они переживают новый перевод.</p>}
-          </div>
-        )}
-      </div>
-    </Sheet>
   );
 }

@@ -31,6 +31,7 @@ import { hasPerm } from '../lib/permissions';
 import { useSession } from '../lib/session';
 import { imageUrl as menuImage } from '../lib/img';
 import { copyImage, copyText } from '../lib/share';
+import { openAlbumShare } from '../lib/sharePlaylist';
 import { attempt, confirmDialog, toast } from '../lib/ui';
 
 /** A release of the catalog (`/album/<ref>`), in the shape of every list: the head — the cover, the kind of release
@@ -117,7 +118,16 @@ export function AlbumPage({ refId }: { refId: string }) {
     if (r) markDownloading(new Set(missing.map((t) => t.ref)));
   };
 
-  /** The album into the chosen playlists: the tracks the library has at once, the rest as they are downloaded. */
+  const shareAlbumRef = String(album.release_id ?? album.ref);
+  const openTelegramShare = () =>
+    openAlbumShare({
+      id: shareAlbumRef,
+      name: album.title,
+      artist: album.artist,
+      albumRef: shareAlbumRef,
+      cover_url: album.cover_url,
+      tracks,
+    });
 
   const share = async () => {
     const url = `${window.location.origin}/#${albumPath(album)}`;
@@ -151,7 +161,12 @@ export function AlbumPage({ refId }: { refId: string }) {
         context="album"
         listId={listId}
         before={(res.loading || sources.some((s) => s.state === 'searching')) ? status : undefined}
-        menu={<IconButton icon="more" label="Ещё" onClick={menu.fromButton} className="text-muted hover:text-fg" />}
+        menu={
+          <div className="flex items-center">
+            <IconButton icon="share" label="Поделиться альбомом" onClick={openTelegramShare} className="text-muted hover:text-fg" />
+            <IconButton icon="more" label="Ещё" onClick={menu.fromButton} className="text-muted hover:text-fg" />
+          </div>
+        }
         pin={
           <PinButton target={{ kind: 'album', path: albumPath(album), title: album.title, artist: album.artist, cover: album.cover_url }} />
         }
@@ -238,6 +253,7 @@ export function AlbumPage({ refId }: { refId: string }) {
               'sep',
               album.cover_url && { icon: 'image', priority: 'cover', label: 'Скопировать обложку', onSelect: () => void copyImage(menuImage(album.cover_url)!) },
             ]),
+            { icon: 'share', label: 'Поделиться…', onSelect: openTelegramShare },
             { icon: 'link', label: 'Скопировать ссылку', shortcut: 'C', onSelect: () => void share() },
             menuGroup('external', 'Открыть в сервисе',
               // every service that has the release: the catalog its record is of, and the other one where it is too

@@ -15,17 +15,19 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import accounts, playlists, quotas
+from app import accounts, playlists, quotas, telegram_share
 from app.api.schemas.common import OkOut
 from app.api.schemas.medialib import PlaylistAddIn, PlaylistPageOut
 from app.api.schemas.playlists import (
     PlaylistCreateIn,
     PlaylistMembershipIn,
     PlaylistMembershipManyIn,
+    PlaylistMixIn,
     PlaylistOfSongOut,
     PlaylistOfSongsOut,
     PlaylistOut,
     PlaylistOwnerOut,
+    PlaylistPeaksOut,
     PlaylistRecAddIn,
     PlaylistRecAddOut,
     PlaylistRecHideIn,
@@ -33,6 +35,8 @@ from app.api.schemas.playlists import (
     PlaylistRemoveIn,
     PlaylistRenameIn,
     PlaylistSongsIn,
+    PlaylistTransitionIn,
+    PlaylistTransitionOut,
     PlaylistVisibilityIn,
 )
 from app.api.wave import track_outs
@@ -41,7 +45,9 @@ from app.db import get_session
 from app.errors import EXTERNAL_ERRORS
 from app.events import bus
 from app.jobs.queue import notify
-from app.library import cards
+from app.library import cards, upgrade
+from app.library.files import main_of
+from app.library.layout import library_abs
 from app.matching.normalize import fingerprint
 from app.mixes import playlist_recs
 from app.models.accounts import User
@@ -125,6 +131,7 @@ async def _outs(
             kind=p.kind,
             owners=[PlaylistOwnerOut(id=p.user_id, name=owner_name)] if owner_name else [],
             is_public=bool(p.is_public),
+            mix_enabled=bool(p.mix_enabled),
             saved=p.id in saved_set,
             owner_id=p.user_id if p.kind == playlists.USER else None,
             owner_name=owner_name,
@@ -345,6 +352,23 @@ async def hide_recommendation(
     return OkOut()
 
 
+@router.get("/peaks/{track_id}", response_model=PlaylistPeaksOut)
+async def playlist_track_peaks(
+    track_id: int,
+    user: User = Depends(current_user),
+    s: AsyncSession = Depends(get_session, scope="function"),
+) -> PlaylistPeaksOut:
+    """160-bar normalized waveform envelope of a library track's main audio file for the Playlist Mix transition sheet."""
+    file = await main_of(s, track_id)
+    if file is None:
+        return PlaylistPeaksOut(peaks=[], length=None)
+    path = library_abs(file.path)
+    if not await asyncio.to_thread(path.is_file):
+        return PlaylistPeaksOut(peaks=[], length=None)
+    length = await playlists.track_duration(s, track_id)
+    return PlaylistPeaksOut(peaks=await upgrade.peaks(path, 160), length=length)
+
+
 @router.get("/{playlist_id}", response_model=PlaylistPageOut)
 async def get_playlist(playlist_id: str, request: Request, user: User = Depends(current_user),
                        s: AsyncSession = Depends(get_session, scope="function")):
@@ -358,13 +382,51 @@ async def get_playlist(playlist_id: str, request: Request, user: User = Depends(
                 SavedPlaylist.user_id == user.id, SavedPlaylist.playlist_id == p.id
             )
         )) is not None
-    head = json.dumps((await _out(s, p, viewer_id=user.id, saved=is_saved)).model_dump(mode="json"))
+    transitions = await playlists.transitions_of(s, p.id)
+    head_obj = (await _out(s, p, viewer_id=user.id, saved=is_saved)).model_dump(mode="json")
+    head_obj["transitions"] = transitions
+    head = json.dumps(head_obj)
     tag = await cards.list_tag(s, p.id, user.id, head)
     kept = {"ETag": tag, "Cache-Control": "private, no-cache"}
     if cards.unchanged(request.headers.get("if-none-match"), tag):
         return Response(status_code=304, headers=kept)
     tracks = await cards.list_json(s, p.id, user.id)
     return Response(f'{head[:-1]},"tracks":{tracks}}}', media_type="application/json", headers=kept)
+
+
+@router.put("/{playlist_id}/mix", response_model=PlaylistOut)
+async def set_mix(
+    playlist_id: str,
+    body: PlaylistMixIn,
+    user: User = Depends(current_user),
+    s: AsyncSession = Depends(get_session, scope="function"),
+) -> PlaylistOut:
+    """Toggle Spotify-style BPM & harmonic key Mix transitions on a user playlist."""
+    p = await _own(s, user, playlist_id, change=True)
+    await playlists.set_mix_enabled(s, p, body.mix_enabled)
+    await s.commit()
+    _say(user.id, p.id)
+    return await _out(s, p, viewer_id=user.id)
+
+
+@router.put("/{playlist_id}/transitions/{track_id}", response_model=PlaylistTransitionOut)
+async def set_transition(
+    playlist_id: str,
+    track_id: int,
+    body: PlaylistTransitionIn,
+    user: User = Depends(current_user),
+    s: AsyncSession = Depends(get_session, scope="function"),
+) -> PlaylistTransitionOut:
+    """Save or reset the outgoing transition envelope & bar length after `track_id` in this playlist."""
+    p = await _own(s, user, playlist_id, change=True)
+    payload: dict[str, str | int] | None = (
+        None if (body.preset == "auto" and body.bars == 4) else {"preset": body.preset, "bars": body.bars}
+    )
+    if not await playlists.set_item_transition(s, p, track_id, payload):
+        raise HTTPException(404, "Трек не найден в плейлисте")
+    await s.commit()
+    _say(user.id, p.id)
+    return PlaylistTransitionOut(preset=body.preset, bars=body.bars)
 
 
 @router.put("/{playlist_id}/visibility", response_model=PlaylistOut)
@@ -508,32 +570,7 @@ async def drop_cover(playlist_id: str, user: User = Depends(current_user),
 
 _COLLAGE_CACHE: dict[tuple[tuple[str, ...], int], bytes] = {}
 _COLLAGE_CACHE_MAX = 128
-
-
-def _collage_jpeg(raws: list[bytes], size: int) -> bytes:
-    """Build a square 2x2 collage (when >= 4 images decoded) or single cropped square cover."""
-    imgs: list[Image.Image] = []
-    for raw in raws:
-        try:
-            imgs.append(ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB"))
-        except (OSError, ValueError, Image.DecompressionBombError) as e:
-            log.debug("playlist collage: skipping unreadable image: %r", e)
-            continue
-    if not imgs:
-        raise ValueError("no valid cover images")
-    px = max(48, min(size, COVER_PX))
-    if len(imgs) >= 4:
-        half = px // 2
-        px = half * 2
-        canvas = Image.new("RGB", (px, px))
-        for idx, im in enumerate(imgs[:4]):
-            tile = ImageOps.fit(im, (half, half), Image.Resampling.LANCZOS)
-            canvas.paste(tile, ((idx % 2) * half, (idx // 2) * half))
-    else:
-        canvas = ImageOps.fit(imgs[0], (px, px), Image.Resampling.LANCZOS)
-    out = io.BytesIO()
-    canvas.save(out, "JPEG", quality=86)
-    return out.getvalue()
+_collage_jpeg = telegram_share.collage_jpeg
 
 
 @router.get("/{playlist_id}/cover", response_class=Response)

@@ -35,6 +35,14 @@ let eqParams: EqParams = {
   gainsDb: EQ_FREQUENCIES.map(() => 0),
   preampDb: 0,
 };
+let suspendTimer: number | undefined;
+
+function clearSuspendTimer() {
+  if (suspendTimer !== undefined && typeof window !== 'undefined') {
+    window.clearTimeout(suspendTimer);
+    suspendTimer = undefined;
+  }
+}
 
 function canUseWebAudio(): boolean {
   if (IOS || typeof window === 'undefined') return false;
@@ -131,11 +139,24 @@ export function loudnessFallbackMultiplier(audio: HTMLAudioElement | null | unde
 
 /** Ensure Web Audio graph is resumed on user play gestures when active. */
 export function resumeAudioGraph(audio?: HTMLAudioElement | null): void {
+  clearSuspendTimer();
   if (!isGraphNeeded()) return;
   if (audio) attachDeck(audio);
   if (ctx && ctx.state === 'suspended') {
     void ctx.resume().catch(() => { /* wait for gesture */ });
   }
+}
+
+/** Suspend the 10-band EQ + compressor Web Audio thread ~2s after playback pauses to save mobile battery. */
+export function suspendAudioGraphSoon(isPlaying: () => boolean): void {
+  clearSuspendTimer();
+  if (!ctx || typeof window === 'undefined') return;
+  suspendTimer = window.setTimeout(() => {
+    suspendTimer = undefined;
+    if (ctx && ctx.state === 'running' && !isPlaying()) {
+      void ctx.suspend().catch(() => { /* ignore */ });
+    }
+  }, 2000);
 }
 
 /** Update per-deck EBU R128 loudness gain (lazily attaching Web Audio only when needed). */
@@ -169,6 +190,7 @@ export function applyDeckLoudness(
 /** Re-apply loudness & EQ state to the active audio decks (called when settings or EQ change). */
 export function refreshAudioGraph(activeDecks: readonly (HTMLAudioElement | null | undefined)[]): void {
   if (isGraphNeeded()) {
+    clearSuspendTimer();
     for (const d of activeDecks) {
       if (!d) continue;
       attachDeck(d);

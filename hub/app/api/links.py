@@ -50,6 +50,7 @@ class OpenOut(Schema):
     artist_ref: str | None = None
     playlist_id: str | None = None
     hub_playlist_id: str | None = None
+    nd_album_id: str | None = None
 
 
 class AudienceTrackIn(Schema):
@@ -138,16 +139,24 @@ async def open_link(dz: str | None = Query(None, pattern=r"^\d{1,20}$"), isrc: s
                     sp: str | None = Query(None, max_length=40), a: str | None = Query(None, max_length=300),
                     t: str | None = Query(None, max_length=300), url: str | None = Query(None, max_length=2048),
                     pl: str | None = Query(None, pattern=r"^\d{1,18}$"),
+                    album: str | None = Query(None, pattern=r"^(\d{1,18}|(lib|dz|sp|ym|am):[A-Za-z0-9_-]{1,96})$"),
+                    nd_album: str | None = Query(None, pattern=r"^[A-Za-z0-9_-]{1,96}$"),
                     user: User = Depends(current_user),
                     s: AsyncSession = Depends(get_session, scope="function")):
-    """A «HomeMusic» link someone shared, opened here: a Hub playlist, a track in this library, else in the catalog,
-    else the words to search by."""
+    """A «HomeMusic» link someone shared, opened here: a Hub playlist, an album, a track in this library, else in the
+    catalog, else the words to search by."""
 
     if pl:
         p = await s.get(Playlist, int(pl))
         if p is not None and p.kind == "user" and (p.user_id == user.id or p.is_public):
             return OpenOut(hub_playlist_id=str(p.id), title=p.name)
         return OpenOut()
+
+    if album:
+        return OpenOut(album_ref=album)
+
+    if nd_album:
+        return OpenOut(nd_album_id=nd_album)
 
     if url:
         try:

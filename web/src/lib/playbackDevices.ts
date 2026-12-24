@@ -11,6 +11,7 @@ import { newEventId } from './plays';
 import { toast, toastError } from './ui';
 import { restorePlayerWave } from './wave';
 import { onHubBack } from './reach';
+import { isDocumentHidden } from './visibility';
 import type { Answer, RemoteAction, RemotePlaybackState, Schemas } from '../api/types';
 
 export type OnlineDevice = Omit<Schemas['Presence-Output'], 'playback'> & {
@@ -147,7 +148,8 @@ function connect() {
     const sig = `${pb.playing}|${pb.ref ?? ''}|${Math.round(pb.volume * 20)}`;
     const now = performance.now();
     const elapsed = now - lastStatePush;
-    if (!force && sig === lastStateSig && elapsed < 3500) return;
+    const minInterval = isDocumentHidden() ? 60_000 : 3500;
+    if (!force && sig === lastStateSig && elapsed < minInterval) return;
     if (!force && elapsed < 600) {
       if (statePushTimer === undefined) {
         statePushTimer = window.setTimeout(() => {
@@ -263,7 +265,17 @@ function connect() {
   const wake = () => { if (!document.hidden) void refresh(); };
   document.addEventListener('visibilitychange', wake);
   const offBack = onHubBack(wake);
-  const heartbeat = window.setInterval(refresh, 12000);
+  let hiddenPresenceTick = 0;
+  const heartbeat = window.setInterval(() => {
+    if (isDocumentHidden() && !outgoing && !receiving) {
+      if (getListenState().phase !== 'playing') return;
+      hiddenPresenceTick = (hiddenPresenceTick + 1) % 3;
+      if (hiddenPresenceTick !== 0) return;
+    } else {
+      hiddenPresenceTick = 0;
+    }
+    void refresh();
+  }, 12000);
   void refresh();
 
   async function apiSendTransfer(target: string) {

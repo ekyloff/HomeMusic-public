@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 
 from app.api.schemas.wave import WaveTrackOut
@@ -27,6 +29,7 @@ class PlaylistOut(Schema):
     # who made it, as an album's artists are named: a list, for a playlist made together; none: the Hub's
     owners: list[PlaylistOwnerOut] = []
     is_public: bool = True
+    mix_enabled: bool = False
     saved: bool = False  # another user's public playlist saved into the viewer's library
     owner_id: int | None = None
     owner_name: str | None = None
@@ -90,3 +93,26 @@ class PlaylistRecHideIn(Schema):
     ref: str = Field(min_length=1, max_length=64)
     artist: str = Field(default="", max_length=256)
     title: str = Field(default="", max_length=256)
+
+
+MixPresetKind = Literal["auto", "fade", "rise", "beat"]
+MixBarsCount = Literal[2, 4, 8]
+
+
+class PlaylistMixIn(Schema):
+    mix_enabled: bool
+
+
+class PlaylistTransitionIn(Schema):
+    preset: MixPresetKind = "auto"
+    bars: MixBarsCount = 4
+
+
+class PlaylistTransitionOut(Schema):
+    preset: MixPresetKind = "auto"
+    bars: MixBarsCount = 4
+
+
+class PlaylistPeaksOut(Schema):
+    peaks: list[int] = []
+    length: float | None = None

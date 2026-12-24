@@ -26,19 +26,31 @@ export function ArtistCard({ artist, sub, overlay, selected, onClick, button, on
   button?: ButtonHTMLAttributes<HTMLButtonElement>; onMenu?: (at?: MenuAt) => void; size?: number; className?: string;
 }) {
   const interactive = !!(onClick || artist.to);
+  const singleWord = !/\s/.test(artist.name.trim());
+  const fluidWidth = /\bw-full\b/.test(className ?? '');
   const body = (
     <>
       <span className="relative">
         <Cover src={artist.photo} size={size} round icon="user" alt="" className={cx('transition-[filter,transform] duration-150', interactive && 'group-hover/artist:scale-[1.02] group-hover/artist:brightness-[1.08]', selected && 'ring-4 ring-accent')} />
         {overlay}
       </span>
-      <span className={cx('line-clamp-2 w-full text-sm font-medium leading-tight', interactive && 'group-hover/artist:underline', selected && 'text-accent')}>{artist.name}</span>
+      <span
+        className={cx(
+          'w-full px-0.5 font-medium leading-tight',
+          size < 96 ? 'text-[13px]' : 'text-sm',
+          singleWord ? 'block truncate' : 'line-clamp-2 overflow-hidden text-ellipsis wrap-break-word',
+          interactive && 'group-hover/artist:underline',
+          selected && 'text-accent',
+        )}
+      >
+        {artist.name}
+      </span>
       {sub !== false && <span className="-mt-1.5 block w-full truncate text-xs text-muted">{sub ?? artistLine()}</span>}
     </>
   );
-  const cls = cx('group/artist flex shrink-0 select-none flex-col items-center gap-2 text-center [-webkit-touch-callout:none]', interactive && 'transition-transform duration-150 active:scale-[0.97]', className);
+  const cls = cx('group/artist flex min-w-0 shrink-0 select-none flex-col items-center gap-2 text-center [-webkit-touch-callout:none]', interactive && 'transition-transform duration-150 active:scale-[0.97]', className);
   const press = onMenu ? menuPressProps(onMenu) : {};
-  const style = { width: size + 8 };
+  const style = fluidWidth ? undefined : { width: size + 12 };
   if (onClick) return <button type="button" {...button} {...press} onClick={onClick} className={cls} style={style}>{body}</button>;
   if (artist.to) return <Link to={artist.to} {...press} className={cls} style={style}>{body}</Link>;
   return <div {...press} className={cls} style={style}>{body}</div>;

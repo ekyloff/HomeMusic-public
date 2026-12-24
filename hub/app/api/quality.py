@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import listen
 from app.api.schemas.common import OkOut, QueuedOut
 from app.auth import require_perm
 from app.catalog.asking import SourceState
@@ -151,6 +152,7 @@ async def accept(row_id: int, file: bool | None = None, user: User = Depends(req
     await enqueue_scan(s)
     await s.commit()
     notify()
+    await listen.forget(f"lib:{row.track_id}")
     bus.publish(user.id, "library", {"kind": "imported", "track_id": row.track_id})
     return OkOut()
 
@@ -166,6 +168,7 @@ async def revert(row_id: int, user: User = Depends(require_perm("manage_files"))
     await enqueue_scan(s)
     await s.commit()
     notify()
+    await listen.forget(f"lib:{row.track_id}")
     bus.publish(user.id, "library", {"kind": "imported", "track_id": row.track_id})
     return OkOut()
 

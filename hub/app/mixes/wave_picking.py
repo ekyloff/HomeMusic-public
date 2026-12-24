@@ -439,10 +439,11 @@ def _disliked(c: candidates.Cand, p: Profile) -> bool:
                       artist_ref=t.artist_ref, artists=t.artists, artist_refs=t.artist_refs)
 
 
-async def reserve(s: AsyncSession, user: User, limit: int, exclude: set[str],
-                  session_id: str | None = None) -> list[candidates.Cand]:
-    """Preview the personal Wave's saved pool (or bootstrap/expand one in memory when cold or smaller than `limit`).
-    Downloads leave the persisted `WaveSession` queue and history alone."""
+async def _read_reserve_context(
+    s: AsyncSession,
+    user: User,
+    session_id: str | None,
+) -> tuple[str | None, str, State | None, Profile]:
     personal = select(WaveSession).where(
         WaveSession.user_id == user.id,
         or_(WaveSession.seed_json.is_(None), WaveSession.seed_json == JSON.NULL),
@@ -458,10 +459,22 @@ async def reserve(s: AsyncSession, user: User, limit: int, exclude: set[str],
         await prepare(profile)
         cache_prepared_profile(user.id, "v2", profile)
     base = State.load(row.state_json) if (row is not None and row.state_json and not row.state_json.get("cleared")) else None
+    return (row.id if row is not None else None), mode, base, profile
+
+
+async def reserve(s: AsyncSession | None, user: User, limit: int, exclude: set[str],
+                  session_id: str | None = None) -> list[candidates.Cand]:
+    """Preview the personal Wave's saved pool (or bootstrap/expand one in memory when cold or smaller than `limit`).
+    Downloads leave the persisted `WaveSession` queue and history alone."""
+    if s is None:
+        async with session_scope() as scoped:
+            row_id, mode, base, profile = await _read_reserve_context(scoped, user, session_id)
+    else:
+        row_id, mode, base, profile = await _read_reserve_context(s, user, session_id)
     st = base
     if st is None or wave_pool.eligible_for_reserve(st, profile, exclude) < limit:
         st = await wave_pool.top_up_reserve_state(
-            user.id, row.id if row is not None else None, mode, base, profile, exclude, limit,
+            user.id, row_id, mode, base, profile, exclude, limit,
         )
     for pool in (st.pool, st.out):
         for ref, cand in list(pool.items()):

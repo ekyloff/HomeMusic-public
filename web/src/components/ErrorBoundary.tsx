@@ -6,6 +6,24 @@ const RELOAD_KEY = 'hm:chunk-reload';
 const UPDATE_RELOADED_FOR = 'hm-reloaded-for';
 const failedGuards = new Set<string>();
 let reloadInFlight = false;
+let lastWorkingHash = '#/home';
+let activeHash = typeof window !== 'undefined' ? (window.location?.hash || '#/home') : '#/home';
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('hashchange', () => {
+    const next = window.location?.hash || '#/home';
+    if (next !== activeHash) {
+      lastWorkingHash = activeHash;
+      activeHash = next;
+    }
+  });
+}
+
+function isOfflineFailure(error: Error): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const msg = error.message || '';
+  return CHUNK_ERR.test(msg) && typeof navigator !== 'undefined' && !navigator.onLine;
+}
 
 function currentRoutePath(): string {
   return (window.location.hash.replace(/^#/, '') || '/').split('?')[0];
@@ -103,12 +121,38 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: E
   state: { error: Error | null; reloading: boolean } = { error: null, reloading: false };
 
   static getDerivedStateFromError(error: Error) {
-    return { error, reloading: CHUNK_ERR.test(error.message || '') };
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    return { error, reloading: !offline && CHUNK_ERR.test(error.message || '') };
   }
+
+  componentDidMount() {
+    window.addEventListener?.('online', this.handleOnline);
+  }
+
+  componentWillUnmount() {
+    window.removeEventListener?.('online', this.handleOnline);
+  }
+
+  private handleOnline = () => {
+    if (this.state.error && CHUNK_ERR.test(this.state.error.message || '')) {
+      this.setState({ error: null, reloading: false });
+    }
+  };
+
+  private goBack = () => {
+    const cur = window.location.hash || '#/home';
+    const fallback = lastWorkingHash && lastWorkingHash !== cur ? lastWorkingHash : '#/home';
+    this.setState({ error: null, reloading: false }, () => {
+      if (window.location.hash !== fallback) {
+        window.location.hash = fallback;
+      }
+    });
+  };
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     if (reloadOnStaleChunk(error)) return;
     if (this.state.reloading) this.setState({ reloading: false });
+    if (isOfflineFailure(error)) return;
     console.error('render failed', error, info.componentStack);
     // the Hub's log is told where it broke too — the bundle's place of the throw and the components around it — so
     // that «что-то сломалось» is looked up there, not asked of the listener's console
@@ -128,22 +172,57 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: E
         </div>
       );
     }
+    const offlineChunk = isOfflineFailure(error) || (CHUNK_ERR.test(error.message || '') && typeof navigator !== 'undefined' && navigator.onLine === false);
+    if (offlineChunk) {
+      return (
+        <div className="flex min-h-[70dvh] flex-col items-center justify-center gap-3 p-6 text-center">
+          <img src="/icons/icon.svg" alt="" width={52} height={52} className="rounded-2xl opacity-65" />
+          <div className="text-base font-semibold">Нет подключения к интернету</div>
+          <p className="max-w-xs text-sm text-muted">
+            Этот экран ещё не сохранён на устройстве — он откроется автоматически, когда появится связь.
+          </p>
+          <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              className="min-h-11 cursor-pointer rounded-full bg-accent px-5 py-2 text-sm font-semibold text-on-accent transition hover:brightness-105 active:scale-95"
+              onClick={this.goBack}
+            >
+              Вернуться назад
+            </button>
+            <button
+              type="button"
+              className="min-h-11 cursor-pointer rounded-full bg-white/10 px-4 py-2 text-sm transition hover:bg-white/15 active:scale-95"
+              onClick={() => this.setState({ error: null })}
+            >
+              Повторить
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-4 p-6 text-center">
         <img src="/icons/icon.svg" alt="" width={56} height={56} className="rounded-2xl opacity-60" />
         <div className="text-base font-semibold">Что-то сломалось</div>
         <pre className="max-w-full overflow-auto whitespace-pre-wrap break-words text-xs opacity-60">{error.message || String(error)}</pre>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap justify-center gap-3">
           <button
             type="button"
-            className="cursor-pointer rounded-full bg-white/10 px-4 py-2 text-sm transition hover:bg-white/15 active:scale-95 active:bg-white/25"
+            className="min-h-11 cursor-pointer rounded-full bg-accent px-5 py-2 text-sm font-semibold text-on-accent transition hover:brightness-105 active:scale-95"
+            onClick={this.goBack}
+          >
+            Вернуться назад
+          </button>
+          <button
+            type="button"
+            className="min-h-11 cursor-pointer rounded-full bg-white/10 px-4 py-2 text-sm transition hover:bg-white/15 active:scale-95 active:bg-white/25"
             onClick={() => this.setState({ error: null })}
           >
             Попробовать снова
           </button>
           <button
             type="button"
-            className="cursor-pointer rounded-full bg-white/10 px-4 py-2 text-sm transition hover:bg-white/15 active:scale-95 active:bg-white/25"
+            className="min-h-11 cursor-pointer rounded-full bg-white/10 px-4 py-2 text-sm transition hover:bg-white/15 active:scale-95 active:bg-white/25"
             onClick={() => {
               this.setState({ reloading: true });
               void reloadWithFreshWorker();

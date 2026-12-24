@@ -35,6 +35,8 @@ function makeListenOut(ref: string): ListenOut {
     sample_peak: 0.9,
     music_start_ms: null,
     music_end_ms: null,
+    bpm: null,
+    musical_key: null,
     stream_url: `/api/listen/stream?ref=${encodeURIComponent(ref)}`,
   };
 }

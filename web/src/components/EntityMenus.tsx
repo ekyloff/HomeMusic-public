@@ -10,6 +10,7 @@ import { imageUrl } from '../lib/img';
 import { hasPerm } from '../lib/permissions';
 import { useSession } from '../lib/session';
 import { copyImage, copyText } from '../lib/share';
+import { openAlbumShare } from '../lib/sharePlaylist';
 import { toggleLike, useLiked } from '../lib/stars';
 import { attempt, toast } from '../lib/ui';
 import { startWave } from '../lib/wave';
@@ -85,6 +86,7 @@ export function AlbumMenu({ album, at, onClose }: { album: MenuAlbum; at: MenuAt
         'sep',
         { icon: 'copy', priority: 'title', label: 'Скопировать название', onSelect: () => void copyText(album.title).then((ok) => ok && toast('Название скопировано', 'success')) },
         (album.cover_url || album.cover_small_url) && { icon: 'image', priority: 'cover', label: 'Скопировать обложку', onSelect: () => void copyCover(album.cover_url || album.cover_small_url) },
+        { icon: 'share', label: 'Поделиться…', onSelect: () => openAlbumShare({ id: String(album.release_id ?? album.ref), name: album.title, artist: album.artist, albumRef: String(album.release_id ?? album.ref), cover_url: album.cover_url || album.cover_small_url }) },
         { icon: 'link', label: 'Скопировать ссылку', shortcut: 'C', onSelect: () => void copyLink(to, 'релиз') },
         menuGroup('external', 'Открыть в сервисе', (album.links ?? []).map((x) => ({ glyph: <BrandIcon service={x.service} size={18} />, label: serviceName(x.service), onSelect: () => void window.open(x.url, '_blank', 'noopener,noreferrer') }))),
       ]}
@@ -157,6 +159,7 @@ export function NdAlbumMenu({ album, at, onClose }: { album: MenuNdAlbum; at: Me
         'sep',
         { icon: 'copy', priority: 'title', label: 'Скопировать название', onSelect: () => void copyText(album.title).then((ok) => ok && toast('Название скопировано', 'success')) },
         album.cover_url && { icon: 'image', priority: 'cover', label: 'Скопировать обложку', onSelect: () => void copyCover(album.cover_url) },
+        { icon: 'share', label: 'Поделиться…', onSelect: () => openAlbumShare({ id: album.id, name: album.title, artist: album.artist, albumRef: album.release_id ? String(album.release_id) : undefined, ndAlbumId: album.id, cover_url: album.cover_url }) },
         { icon: 'link', label: 'Скопировать ссылку', shortcut: 'C', onSelect: () => void copyLink(to, 'альбом') },
       ]}
     />

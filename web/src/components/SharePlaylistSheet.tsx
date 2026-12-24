@@ -1,17 +1,23 @@
 import { useMemo, useState } from 'react';
 import { api } from '../api/client';
-import type { NdSongOut } from '../api/types';
 import { tracksWord } from '../lib/format';
 import { useHubQuery } from '../lib/query';
 import { queryClient, rememberSnapshot } from '../lib/queryClient';
 import { qk } from '../lib/queryKeys';
 import {
   closePlaylistShare,
+  DEFAULT_SHARE_TRACKS,
   MAX_PLAYLIST_SHARE_TRACKS,
   usePlaylistShare,
   type SharePlaylistTarget,
+  type ShareTrackItem,
 } from '../lib/sharePlaylist';
-import { deliverPlaylistToTelegram, openTelegramSetup, type TelegramChat } from '../lib/telegram';
+import {
+  deliverAlbumToTelegram,
+  deliverPlaylistToTelegram,
+  openTelegramSetup,
+  type TelegramChat,
+} from '../lib/telegram';
 import { attempt } from '../lib/ui';
 import { Icon } from './Icon';
 import { ServiceIcon } from './ServiceBadge';
@@ -21,56 +27,85 @@ import { Button, Checkbox, Cover, Sheet, Spinner, cx } from './ui';
 
 type Preset = 'none' | 'recent' | 'first' | 'random' | 'manual';
 
-const EMPTY_TRACKS: readonly NdSongOut[] = [];
+const EMPTY_TRACKS: readonly ShareTrackItem[] = [];
 
-const isSendable = (t: NdSongOut): t is NdSongOut & { library_track_id: number; nd_song_id: string } =>
+const isSendable = (t: ShareTrackItem): t is ShareTrackItem & { library_track_id: number; nd_song_id: string } =>
   t.library_track_id != null && Boolean(t.nd_song_id);
 
-function pickRecent(tracks: readonly (NdSongOut & { library_track_id: number })[]): number[] {
+function pickRecent(tracks: readonly (ShareTrackItem & { library_track_id: number })[], limit: number): number[] {
   const dated = tracks.some((t) => t.added_at);
   const ordered = dated
     ? [...tracks].sort((a, b) => (b.added_at ?? '').localeCompare(a.added_at ?? ''))
     : [...tracks].reverse();
-  return ordered.slice(0, MAX_PLAYLIST_SHARE_TRACKS).map((t) => t.library_track_id);
+  return ordered.slice(0, limit).map((t) => t.library_track_id);
 }
 
-function pickFirst(tracks: readonly (NdSongOut & { library_track_id: number })[]): number[] {
-  return tracks.slice(0, MAX_PLAYLIST_SHARE_TRACKS).map((t) => t.library_track_id);
+function pickFirst(tracks: readonly (ShareTrackItem & { library_track_id: number })[], limit: number): number[] {
+  return tracks.slice(0, limit).map((t) => t.library_track_id);
 }
 
-function pickRandom(tracks: readonly (NdSongOut & { library_track_id: number })[]): number[] {
+function pickRandom(tracks: readonly (ShareTrackItem & { library_track_id: number })[], limit: number): number[] {
   const pool = [...tracks];
   for (let i = pool.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [pool[i], pool[j]] = [pool[j], pool[i]];
   }
-  return pool.slice(0, MAX_PLAYLIST_SHARE_TRACKS).map((t) => t.library_track_id);
+  return pool.slice(0, limit).map((t) => t.library_track_id);
 }
 
 export function SharePlaylistSheet() {
   const target = usePlaylistShare();
   if (!target) return null;
-  const key = `${target.id}:${(target.initialTrackIds ?? []).join(',')}`;
+  const key = `${target.kind ?? 'playlist'}:${target.id}:${(target.initialTrackIds ?? []).join(',')}`;
   return <Body key={key} target={target} />;
 }
 
 function Body({ target }: { target: SharePlaylistTarget }) {
-  const needFetch = target.tracks === undefined || target.is_public === undefined;
+  const isAlbum = target.kind === 'album';
+  const needPlaylistFetch = !isAlbum && (target.tracks === undefined || target.is_public === undefined);
+  const needAlbumFetch = isAlbum && target.tracks === undefined && Boolean(target.albumRef || target.ndAlbumId);
+
   const plQuery = useHubQuery({
     queryKey: qk.library.playlist(target.id),
     queryFn: (s) => api.playlist(target.id, s),
-    enabled: needFetch,
+    enabled: needPlaylistFetch,
     staleTime: 30_000,
   });
 
-  const tracks = target.tracks ?? plQuery.data?.tracks ?? EMPTY_TRACKS;
-  const name = plQuery.data?.name ?? target.name;
-  const editable = target.editable ?? plQuery.data?.editable;
-  const serverPublic = plQuery.data?.is_public ?? target.is_public;
+  const albumQuery = useHubQuery({
+    queryKey: ['share-album', target.albumRef ?? '', target.ndAlbumId ?? ''],
+    queryFn: async (s) => {
+      if (target.albumRef) {
+        const a = await api.album(target.albumRef, s);
+        return { title: a.title, artist: a.artist, tracks: a.tracks ?? [] };
+      }
+      const a = await api.ndAlbum(target.ndAlbumId!, s);
+      return { title: a.title, artist: a.artist, tracks: a.tracks ?? [] };
+    },
+    enabled: needAlbumFetch,
+    staleTime: 30_000,
+  });
+
+  const tracks: readonly ShareTrackItem[] =
+    target.tracks ?? (isAlbum ? albumQuery.data?.tracks : plQuery.data?.tracks) ?? EMPTY_TRACKS;
+  const rawName = (isAlbum ? albumQuery.data?.title : plQuery.data?.name) ?? target.name;
+  const artist = isAlbum ? (albumQuery.data?.artist ?? target.artist ?? null) : null;
+  const displayName = isAlbum && artist ? `${artist} — ${rawName}` : rawName;
+  const editable = isAlbum ? false : (target.editable ?? plQuery.data?.editable);
+  const serverPublic = isAlbum ? true : (plQuery.data?.is_public ?? target.is_public);
 
   const [publicOverride, setPublicOverride] = useState<boolean | null>(null);
   const [makingPublic, setMakingPublic] = useState(false);
   const isPublic = publicOverride ?? serverPublic;
+
+  const stQuery = useHubQuery({
+    queryKey: qk.system.telegram(),
+    queryFn: (s) => api.telegram(s),
+    keep: 'telegram',
+    staleTime: 60_000,
+  });
+  const st = stQuery.data ?? (stQuery.error ? { configured: false, ready: false } : null);
+  const maxTracks = Math.max(5, Math.min(MAX_PLAYLIST_SHARE_TRACKS, st?.max_tracks ?? DEFAULT_SHARE_TRACKS));
 
   const sendable = useMemo(() => tracks.filter(isSendable), [tracks]);
   const initialIds = useMemo(
@@ -85,13 +120,8 @@ function Body({ target }: { target: SharePlaylistTarget }) {
   const [anonymous, setAnonymous] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
-  const stQuery = useHubQuery({
-    queryKey: qk.system.telegram(),
-    queryFn: (s) => api.telegram(s),
-    keep: 'telegram',
-    staleTime: 60_000,
-  });
-  const st = stQuery.data ?? (stQuery.error ? { configured: false, ready: false } : null);
+  const activeSelectedIds = useMemo(() => selectedIds.slice(0, maxTracks), [selectedIds, maxTracks]);
+
   const chatsQuery = useHubQuery({
     queryKey: qk.system.telegramChats(),
     queryFn: (s) => api.telegramChats(s),
@@ -101,7 +131,7 @@ function Body({ target }: { target: SharePlaylistTarget }) {
   });
   const chats = chatsQuery.data ?? (chatsQuery.error ? [] : null);
 
-  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedSet = useMemo(() => new Set(activeSelectedIds), [activeSelectedIds]);
   const filteredTracks = useMemo(() => {
     const q = query.trim().toLocaleLowerCase('ru');
     if (!q) return tracks;
@@ -112,9 +142,14 @@ function Body({ target }: { target: SharePlaylistTarget }) {
     );
   }, [tracks, query]);
 
-  const shareUrl = `${window.location.origin}/open?pl=${encodeURIComponent(target.id)}`;
+  const shareUrl = isAlbum
+    ? target.albumRef
+      ? `${window.location.origin}/open?album=${encodeURIComponent(target.albumRef)}`
+      : `${window.location.origin}/open?nd_album=${encodeURIComponent(target.ndAlbumId ?? target.id)}`
+    : `${window.location.origin}/open?pl=${encodeURIComponent(target.id)}`;
 
   const makePublic = async () => {
+    if (isAlbum) return;
     setMakingPublic(true);
     const updated = await attempt(
       () => api.playlistSetVisibility(target.id, true),
@@ -134,27 +169,37 @@ function Body({ target }: { target: SharePlaylistTarget }) {
       setSelectedIds([]);
       setPicking(false);
     } else if (next === 'recent') {
-      setSelectedIds(pickRecent(sendable));
+      setSelectedIds(pickRecent(sendable, maxTracks));
     } else if (next === 'first') {
-      setSelectedIds(pickFirst(sendable));
+      setSelectedIds(pickFirst(sendable, maxTracks));
     } else if (next === 'random') {
-      setSelectedIds(pickRandom(sendable));
+      setSelectedIds(pickRandom(sendable, maxTracks));
     }
   };
 
   const toggleTrack = (trackId: number) => {
     setPreset('manual');
     setSelectedIds((prev) => {
-      if (prev.includes(trackId)) return prev.filter((id) => id !== trackId);
-      if (prev.length >= MAX_PLAYLIST_SHARE_TRACKS) return prev;
-      return [...prev, trackId];
+      const current = prev.slice(0, maxTracks);
+      if (current.includes(trackId)) return current.filter((id) => id !== trackId);
+      if (current.length >= maxTracks) return current;
+      return [...current, trackId];
     });
   };
 
   const send = (chat: TelegramChat) => {
-    const ids = [...selectedIds];
+    const ids = [...activeSelectedIds];
     closePlaylistShare();
-    void deliverPlaylistToTelegram(target.id, name, ids, { anonymous, chat });
+    if (isAlbum) {
+      void deliverAlbumToTelegram(
+        { albumRef: target.albumRef ?? null, ndAlbumId: target.ndAlbumId ?? null },
+        displayName,
+        ids,
+        { anonymous, chat },
+      );
+    } else {
+      void deliverPlaylistToTelegram(target.id, rawName, ids, { anonymous, chat });
+    }
   };
 
   const refresh = async () => {
@@ -167,12 +212,24 @@ function Body({ target }: { target: SharePlaylistTarget }) {
     }
   };
 
+  const count = activeSelectedIds.length;
+  const batchesCount = Math.ceil(count / 10);
   const formatSummary =
-    selectedIds.length === 0
-      ? 'Одним сообщением: обложка, ссылка и кнопка ❤️'
-      : selectedIds.length === 1
-        ? 'Одним сообщением: трек, ссылка на плейлист и кнопка ❤️'
-        : `Одним сообщением: альбом (${tracksWord(selectedIds.length)}) и ссылка`;
+    count === 0
+      ? isAlbum
+        ? 'Одним сообщением: обложка и ссылка на альбом'
+        : 'Одним сообщением: обложка, ссылка и кнопка ❤️'
+      : count === 1
+        ? isAlbum
+          ? 'Одним сообщением: трек и ссылка на альбом'
+          : 'Одним сообщением: трек, ссылка на плейлист и кнопка ❤️'
+        : count <= 10
+          ? `Одним сообщением: ${tracksWord(count)} и ссылка`
+          : `Серией из ${batchesCount} сообщений (${tracksWord(count)}) со ссылкой`;
+
+  const loadingList = (needPlaylistFetch && plQuery.loading) || (needAlbumFetch && albumQuery.loading);
+  const takeCount = Math.min(maxTracks, sendable.length);
+  const firstLabel = isAlbum && sendable.length <= maxTracks ? `Все (${sendable.length})` : `Первые (${takeCount})`;
 
   const label = 'px-4 pb-1 pt-3 text-xs text-muted';
   const pillClass = (active: boolean) =>
@@ -184,9 +241,9 @@ function Body({ target }: { target: SharePlaylistTarget }) {
     );
 
   return (
-    <Sheet open onClose={closePlaylistShare} title={`Поделиться: ${name}`}>
+    <Sheet open onClose={closePlaylistShare} title={`Поделиться: ${rawName}`}>
       <div className="-mx-4 -my-3 flex flex-col pb-2">
-        {isPublic === false && editable !== false && (
+        {!isAlbum && isPublic === false && editable !== false && (
           <div
             role="status"
             className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-xs"
@@ -254,11 +311,11 @@ function Body({ target }: { target: SharePlaylistTarget }) {
               <div className="flex items-center justify-between gap-2 pb-2">
                 <span className="text-xs font-medium text-fg">
                   Прикрепить треки
-                  <span className="ml-1.5 font-normal text-muted">
-                    {selectedIds.length} / {MAX_PLAYLIST_SHARE_TRACKS}
+                  <span className="ml-1.5 font-normal tabular-nums text-muted">
+                    {count} / {maxTracks}
                   </span>
                 </span>
-                {needFetch && plQuery.loading ? (
+                {loadingList ? (
                   <Spinner size={14} />
                 ) : sendable.length > 0 ? (
                   <button
@@ -279,15 +336,19 @@ function Body({ target }: { target: SharePlaylistTarget }) {
                   <button type="button" aria-pressed={preset === 'none'} onClick={() => applyPreset('none')} className={pillClass(preset === 'none')}>
                     Без треков
                   </button>
-                  <button type="button" aria-pressed={preset === 'recent'} onClick={() => applyPreset('recent')} className={pillClass(preset === 'recent')}>
-                    Недавние ({Math.min(MAX_PLAYLIST_SHARE_TRACKS, sendable.length)})
-                  </button>
+                  {!isAlbum && (
+                    <button type="button" aria-pressed={preset === 'recent'} onClick={() => applyPreset('recent')} className={pillClass(preset === 'recent')}>
+                      Недавние ({takeCount})
+                    </button>
+                  )}
                   <button type="button" aria-pressed={preset === 'first'} onClick={() => applyPreset('first')} className={pillClass(preset === 'first')}>
-                    Первые ({Math.min(MAX_PLAYLIST_SHARE_TRACKS, sendable.length)})
+                    {firstLabel}
                   </button>
-                  <button type="button" aria-pressed={preset === 'random'} onClick={() => applyPreset('random')} className={pillClass(preset === 'random')}>
-                    Случайные ({Math.min(MAX_PLAYLIST_SHARE_TRACKS, sendable.length)})
-                  </button>
+                  {sendable.length > 1 && (
+                    <button type="button" aria-pressed={preset === 'random'} onClick={() => applyPreset('random')} className={pillClass(preset === 'random')}>
+                      Случайные ({takeCount})
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -301,7 +362,7 @@ function Body({ target }: { target: SharePlaylistTarget }) {
                         type="search"
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
-                        aria-label="Поиск треков в плейлисте"
+                        aria-label={isAlbum ? 'Поиск треков в альбоме' : 'Поиск треков в плейлисте'}
                         placeholder="Найти трек…"
                         className="input !h-8 w-full text-xs"
                       />
@@ -311,9 +372,9 @@ function Body({ target }: { target: SharePlaylistTarget }) {
                     {filteredTracks.map((t) => {
                       const ok = isSendable(t);
                       const checked = ok && selectedSet.has(t.library_track_id);
-                      const limitReached = !checked && selectedIds.length >= MAX_PLAYLIST_SHARE_TRACKS;
+                      const limitReached = !checked && count >= maxTracks;
                       const disabled = !ok || limitReached;
-                      const rowKey = t.library_track_id != null ? String(t.library_track_id) : `${t.title}:${t.artist}`;
+                      const rowKey = t.library_track_id != null ? String(t.library_track_id) : `${t.ref ?? ''}:${t.title}:${t.artist ?? ''}`;
                       return (
                         <label
                           key={rowKey}
@@ -334,7 +395,7 @@ function Body({ target }: { target: SharePlaylistTarget }) {
                               <TrackTitle title={t.title} track={t} />
                             </span>
                             <span className="block truncate text-[11px] text-muted">
-                              {t.artist || 'Неизвестный исполнитель'}
+                              {t.artist || artist || 'Неизвестный исполнитель'}
                               {!ok && ' · не скачан'}
                             </span>
                           </span>
@@ -366,7 +427,7 @@ function Body({ target }: { target: SharePlaylistTarget }) {
           <ServiceLinkTile
             service="homemusic"
             label="HomeMusic"
-            full={`HomeMusic — ${name}`}
+            full={`HomeMusic — ${displayName}`}
             url={shareUrl}
             loading={false}
           />

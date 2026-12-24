@@ -12,12 +12,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from sqlalchemy import select
 
 from app.catalog.cache import cache_set_many
 from app.db import session_scope
 from app.errors import EXTERNAL_ERRORS, ExternalError
 from app.library.tracks import by_ref
 from app.listen_picks import pick_key
+from app.models.library import TrackFile
 from app.net import Priority, make_client, priority_context
 from app.providers.base import FILE_REF, Candidate, StreamSource, TrackQuery, file_ref
 from app.services import svc
@@ -196,7 +198,11 @@ async def _track_addresses(ref: str) -> list[str]:
     async with session_scope() as s:
         track = await by_ref(s, ref)
         if track is not None:
-            return list(dict.fromkeys(r for r in (f"lib:{track.id}", ref, track.ref) if r))
+            songs = (await s.execute(
+                select(TrackFile.nd_song_id).where(TrackFile.track_id == track.id, TrackFile.nd_song_id.is_not(None))
+            )).scalars().all()
+            nd_refs = [f"nd:{sid}" for sid in songs if sid]
+            return list(dict.fromkeys(r for r in (f"lib:{track.id}", ref, track.ref, *nd_refs) if r))
     return [ref]
 
 

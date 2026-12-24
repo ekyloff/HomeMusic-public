@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 RESERVE_POOL_TTL_S = 900.0
 RESERVE_GATHER_MAX_S = 6.0
 RESERVE_MAX_ROUNDS = 3
+RESERVE_POOL_CAP = 600
 _reserve_pools: dict[int, tuple[float, str | None, State]] = {}
 
 
@@ -282,10 +283,18 @@ async def top_up_reserve_state(
             exc = task.exception()
             if exc is None:
                 batch_results.extend(task.result())
+            else:
+                log.warning("wave reserve generator failed: %r", exc)
         if batch_results:
             await absorb(rt, batch_results)
         if len(st.pool) <= before:
             break
 
-    _reserve_pools[user_id] = (time.monotonic() + RESERVE_POOL_TTL_S, session_id, State.load(st.dump()))
+    now_end = time.monotonic()
+    for uid in [k for k, v in _reserve_pools.items() if v[0] <= now_end]:
+        _reserve_pools.pop(uid, None)
+    if len(st.pool) > RESERVE_POOL_CAP:
+        top = sorted(st.pool.items(), key=lambda item: item[1].score, reverse=True)[:RESERVE_POOL_CAP]
+        st.pool = dict(top)
+    _reserve_pools[user_id] = (now_end + RESERVE_POOL_TTL_S, session_id, State.load(st.dump()))
     return st

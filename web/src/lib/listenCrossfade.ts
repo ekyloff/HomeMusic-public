@@ -2,6 +2,7 @@ import { isCasting } from './chromecast';
 import { pinOutgoingAudioBlob } from './audioBlobs';
 import { applyDeckLoudness } from './audioGraph';
 import { applyVolume, hardPause } from './listenMedia';
+import { finalizeTrackCache } from './listenRecovery';
 import {
   IOS,
   clearAudio,
@@ -14,6 +15,7 @@ import {
 } from './listenState';
 import type { ListenTrack } from './listenTrack';
 import { effectiveMusicBounds, getPlaybackSettings, sameAlbumTransition } from './playbackSettings';
+import { mixEnvelopeGains, resolveActiveMixTransition, type MixPreset } from './playlistMix';
 
 interface ActiveCrossfade {
   id: number;
@@ -25,6 +27,8 @@ interface ActiveCrossfade {
   source: MediaSource;
   startedAt: number;
   durationMs: number;
+  preset: MixPreset;
+  trimSilence: boolean;
   committed: boolean;
   timer: number | undefined;
   controller: AbortController;
@@ -111,14 +115,11 @@ export interface CrossfadeHooks {
   advanceNatural: () => void;
 }
 
-/** Called from `timeupdate` on the active deck to trigger trailing silence trim or equal-power crossfade. */
+/** Called from `timeupdate` on the active deck to trigger trailing silence trim or equal-power / playlist-mix crossfade. */
 export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHooks) {
   if (active || audio !== rt.audio || audio.paused || audio.ended || isCasting()) return;
-  const settings = getPlaybackSettings();
-  if (!settings.smartTransitions && settings.crossfadeSec <= 0) return;
   const s = getListenState();
   if (s.phase !== 'playing' || !s.track || s.repeat === 'one' || rt.pendingPlayback || rt.manualOpening) return;
-  // Don't interfere with manual queue items (which require server claim before playing)
   if (s.manualQueue.length > 0) return;
   if (triggeredForTrackRef === s.track.ref) return;
 
@@ -130,25 +131,30 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
   const nextTrack = s.queue[nextIdx];
   if (!nextTrack || nextTrack.ref === s.track.ref) return;
 
-  // Same album in natural order: keep gapless flow (no crossfade, no silence trim)
-  if (sameAlbumTransition(s.track, nextTrack, s.shuffle)) return;
+  const source = sourceOf(nextTrack, s.context);
+  const nextInfo = source.info ?? said.get(source.ref) ?? source.kept ?? null;
+  const mixPlan = resolveActiveMixTransition(s.listId, s.shuffle, s.track, s.info, nextTrack, nextInfo);
+  const settings = getPlaybackSettings();
+  if (!mixPlan && !settings.smartTransitions && settings.crossfadeSec <= 0) return;
 
-  const { endSec } = effectiveMusicBounds(duration, s.info, settings.smartTransitions);
+  // Same album in natural order: keep gapless flow unless Playlist Mix mode was explicitly turned on
+  if (!mixPlan && sameAlbumTransition(s.track, nextTrack, s.shuffle)) return;
+
+  const trimSilence = Boolean(mixPlan || settings.smartTransitions);
+  const { endSec } = effectiveMusicBounds(duration, s.info, trimSilence);
   const remaining = endSec - audio.currentTime;
   if (remaining <= 0.15) {
-    if (settings.smartTransitions && endSec < duration - 0.3) {
+    if (trimSilence && endSec < duration - 0.3) {
       triggeredForTrackRef = s.track.ref;
       hooks.advanceNatural();
     }
     return;
   }
 
-  const cfSec = IOS ? 0 : settings.crossfadeSec;
+  const cfSec = mixPlan ? mixPlan.durationSec : IOS ? 0 : settings.crossfadeSec;
   if (cfSec <= 0) return;
-  // Only start crossfade once we're inside the window and the track has played past the intro
   if (remaining > cfSec || audio.currentTime < Math.min(3, cfSec)) return;
 
-  const source = sourceOf(nextTrack, s.context);
   // Local blob files that aren't open yet need async OPFS read; only crossfade direct URLs or already-open local URLs
   if (source.localFile && !source.localFile.url) return;
 
@@ -158,7 +164,6 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
   const controller = new AbortController();
   const { signal } = controller;
   const id = ++seq;
-  const nextInfo = source.info ?? said.get(source.ref) ?? source.kept ?? null;
 
   const cf: ActiveCrossfade = {
     id,
@@ -170,6 +175,8 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
     source,
     startedAt: 0,
     durationMs: fadeMs,
+    preset: mixPlan ? mixPlan.preset : 'auto',
+    trimSilence,
     committed: false,
     timer: undefined,
     controller,
@@ -181,7 +188,7 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
     if (cf.startedAt > 0) return;
     // Apply incoming track's loudness gain and leading silence skip
     applyDeckLoudness(incoming, nextInfo?.loudness_lufs ?? null, nextInfo?.sample_peak ?? null);
-    if (settings.smartTransitions && nextInfo) {
+    if (cf.trimSilence && nextInfo) {
       const nextDur = Number.isFinite(incoming.duration) && incoming.duration > 0 ? incoming.duration : nextTrack.duration_s || 0;
       const { startSec } = effectiveMusicBounds(nextDur, nextInfo, true);
       if (startSec >= 0.25 && incoming.currentTime < startSec - 0.1) {
@@ -197,9 +204,7 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
       if (active?.id !== id || signal.aborted) return;
       const elapsed = performance.now() - cf.startedAt;
       const t = Math.min(1, elapsed / cf.durationMs);
-      // Equal-power crossfade curve: constant perceived acoustic energy (cos² + sin² = 1)
-      const gOut = Math.cos((t * Math.PI) / 2);
-      const gIn = Math.sin((t * Math.PI) / 2);
+      const { out: gOut, in: gIn } = mixEnvelopeGains(t, cf.preset);
       crossfadeOutgoingGain = gOut;
       crossfadeIncomingGain = gIn;
 
@@ -210,6 +215,7 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
       // Spotube UX: hold outgoing track metadata on player card until incoming track is louder (t >= 0.5)
       if (!cf.committed && t >= 0.5) {
         cf.committed = true;
+        finalizeTrackCache(true);
         pinOutgoingAudioBlob(rt.activeLocal?.blobId ?? null);
         hooks.startNow(cf.queue, cf.nextIndex, { auto: true, dir: 'next' }, cf.source, cf.incoming, true);
       }

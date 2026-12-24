@@ -7,7 +7,7 @@ import { useRoute } from '../lib/router';
 import { hasPerm } from '../lib/permissions';
 import { useSession } from '../lib/session';
 import { clearSelection, playable, selData, selectAll, selectedTracks, useSelectionCount } from '../lib/selection';
-import { MAX_PLAYLIST_SHARE_TRACKS, openPlaylistShare } from '../lib/sharePlaylist';
+import { MAX_PLAYLIST_SHARE_TRACKS, openAlbumShare, openPlaylistShare } from '../lib/sharePlaylist';
 import { openShare } from '../lib/shareTrack';
 import { openTagsSheet } from '../lib/tags';
 import { toast } from '../lib/ui';
@@ -96,11 +96,27 @@ export function SelectionBar() {
           size={20}
           label="Поделиться"
           onClick={() => {
-            const plMatch = /^\/playlist\/(\d+)$/.exec(route.path);
-            if (plMatch && fileIds.length >= 1 && fileIds.length <= MAX_PLAYLIST_SHARE_TRACKS && fileIds.length === picked.length) {
-              clearSelection();
-              openPlaylistShare({ id: plMatch[1], name: 'Плейлист', initialTrackIds: fileIds });
-              return;
+            if (fileIds.length >= 1 && fileIds.length <= MAX_PLAYLIST_SHARE_TRACKS && fileIds.length === picked.length) {
+              const plMatch = /^\/playlist\/(\d+)$/.exec(route.path);
+              if (plMatch) {
+                clearSelection();
+                openPlaylistShare({ id: plMatch[1], name: 'Плейлист', initialTrackIds: fileIds });
+                return;
+              }
+              const albumMatch = /^\/album\/([^/]+)$/.exec(route.path);
+              if (albumMatch) {
+                const ref = decodeURIComponent(albumMatch[1]);
+                clearSelection();
+                openAlbumShare({ id: ref, name: 'Альбом', albumRef: ref, initialTrackIds: fileIds });
+                return;
+              }
+              const ndAlbumMatch = /^\/lib\/album\/([^/]+)$/.exec(route.path);
+              if (ndAlbumMatch) {
+                const ndId = decodeURIComponent(ndAlbumMatch[1]);
+                clearSelection();
+                openAlbumShare({ id: ndId, name: 'Альбом', ndAlbumId: ndId, initialTrackIds: fileIds });
+                return;
+              }
             }
             openShare(take());
           }}

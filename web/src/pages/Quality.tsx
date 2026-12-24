@@ -6,7 +6,7 @@ import { titleWithVersion } from '../lib/versionLabels';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { QualityRow } from '../api/types';
-import { fileReplaced } from '../lib/heard';
+import { fileTaken } from '../lib/listen';
 import { Icon } from '../components/Icon';
 import { Button, Empty, ErrorState, PageHeader, ProgressBar, SkeletonRows, cx, Segmented } from '../components/ui';
 import { fmtDuration, tracksWord } from '../lib/format';
@@ -93,7 +93,7 @@ export function QualityPage() {
     setBusy(null);
     if (!ok) return;
     if (yes) invalidateTrackEdited();
-    if (yes && (r.kind !== 'identify' || file)) fileReplaced({ library_track_id: r.track_id });
+    if (yes && (r.kind !== 'identify' || file)) fileTaken(r.track_id);
     res.reload(true);
   };
   /** «Другая версия той же песни»: the track stays as it is, tied to the catalog's record as a version. */
@@ -113,7 +113,7 @@ export function QualityPage() {
     if (!ok) return;
     setOpen(null);
     invalidateTrackEdited();
-    fileReplaced({ library_track_id: r.track_id });
+    fileTaken(r.track_id);
     res.reload(true);
   };
   const takeAll = async () => {
@@ -121,7 +121,12 @@ export function QualityPage() {
     if (!(await confirmDialog({ title: `Заменить ${tracksWord(list.length)}?`, body: 'Это записи, которые звучат похоже, но не одинаково — возможно, другие версии. Старые файлы уйдут в корзину на 30 дней.', okLabel: 'Заменить' }))) return;
     setBusy('all');
     let n = 0;
-    for (const r of list) if (await attempt(() => api.qualityAccept(r.id))) n++;
+    for (const r of list) {
+      if (await attempt(() => api.qualityAccept(r.id))) {
+        n++;
+        fileTaken(r.track_id);
+      }
+    }
     setBusy(null);
     toast(`Заменено: ${tracksWord(n)}`, 'success');
     invalidateTrackEdited();

@@ -113,6 +113,8 @@ async def update_user_access(
             user.quota_upload_gb = body.quotas.quota_upload_gb
         if "quota_upload_files" in fields:
             user.quota_upload_files = body.quotas.quota_upload_files
+        if "quota_tg_share_tracks" in fields:
+            user.quota_tg_share_tracks = body.quotas.quota_tg_share_tracks
     await s.commit()
     return await user_detail(user_id, admin, s)
 

@@ -225,6 +225,7 @@ class TrackAudioAnalysis(Base):
     lyrics_match_ratio: Mapped[float | None] = mapped_column(Float)
     suggested_offset_ms: Mapped[int | None] = mapped_column(Integer)
     censor_hits_json: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list)
+    aligner_ver: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     checked_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

@@ -340,7 +340,7 @@ export function sourceOf(track: ListenTrack, context: string) {
       localFile = { kind: 'heard', key: hKey, blobId: audioBlobId('heard', hKey), url: heardAudioUrl(hKey) };
     }
   }
-  const network = listenStreamUrl(ref) + recording + mobileQuality;
+  const network = listenStreamUrl(ref, undefined, streamRevisionOf(ref, track)) + recording + mobileQuality;
   const url = localFile?.url ?? network;
   const localInfo = localFile
     ? localFile.kind === 'kept'
@@ -365,6 +365,88 @@ export function aacFallback(a: HTMLAudioElement): string | null {
   src.searchParams.delete('can');
   src.searchParams.set('fresh', '1'); // the service worker must not hand back the rejected copy
   return src.href;
+}
+
+/** One-shot cache-busted stream retry when `<audio>` hits a mid-stream `MEDIA_ERR_NETWORK` (e.g. an underlying
+ * library file was replaced across ranges or a transient Range connection dropped). */
+export function freshNetworkRetry(a: HTMLAudioElement, track: ListenTrack | null): string | null {
+  if (!hubReachable()) return null;
+  const raw = a.getAttribute('src') || a.src;
+  if (!raw) return null;
+  const src = new URL(raw, window.location.href);
+  if (a.error?.code !== MediaError.MEDIA_ERR_NETWORK || src.pathname !== '/api/listen/stream' || src.searchParams.has('fresh')) {
+    return null;
+  }
+  const ref = src.searchParams.get('ref') ?? (track ? playbackRef(track) : '');
+  const rev = bumpStreamRevision(track?.library_track_id ?? null, ref || track?.ref);
+  src.searchParams.set('fresh', '1');
+  src.searchParams.set('v', rev);
+  return src.href;
+}
+
+const streamRevisions = new Map<string, string>();
+let streamRevSeq = 0;
+
+/** Mint a unique stream revision token so Chromium's in-memory `MultiBuffer` (`blink::UrlIndex`) never mixes
+ * byte ranges from a previously opened codec/container with a newly replaced file on the same `lib:<id>` ref. */
+export function bumpStreamRevision(libraryTrackId: number | null, trackRef?: string | null): string {
+  const token = `${Date.now().toString(36)}-${(++streamRevSeq).toString(36)}`;
+  if (libraryTrackId != null) {
+    const libRef = `lib:${libraryTrackId}`;
+    streamRevisions.set(libRef, token);
+    said.delete(libRef);
+  }
+  if (trackRef) {
+    streamRevisions.set(trackRef, token);
+    said.delete(trackRef);
+  }
+  return token;
+}
+
+export function streamRevisionOf(ref: string, track?: Pick<ListenTrack, 'ref' | 'library_track_id' | 'file'>): string | null {
+  return (
+    streamRevisions.get(ref)
+    ?? (track?.library_track_id != null ? streamRevisions.get(`lib:${track.library_track_id}`) : undefined)
+    ?? (track?.ref ? streamRevisions.get(track.ref) : undefined)
+    ?? track?.file?.uid
+    ?? said.get(ref)?.file_uid
+    ?? null
+  );
+}
+
+/** Strip stale `file` metadata on every queue entry matching a replaced library track and bump its stream revision. */
+export function clearReplacedTrackFile(libraryTrackId: number, explicitRef?: string | null): string | null {
+  let matchedRef: string | null = explicitRef ?? null;
+  const matches = (t: ListenTrack) =>
+    t.library_track_id === libraryTrackId || t.ref === `lib:${libraryTrackId}` || (explicitRef != null && t.ref === explicitRef);
+  const strip = (list: readonly ListenTrack[]): readonly ListenTrack[] => {
+    let changed = false;
+    const next = list.map((t) => {
+      if (!matches(t)) return t;
+      matchedRef ??= t.ref;
+      if (t.file == null && !t.unavailable) return t;
+      changed = true;
+      return { ...t, file: null, unavailable: undefined };
+    });
+    return changed ? next : list;
+  };
+  if (rt.unshuffled) rt.unshuffled = strip(rt.unshuffled);
+  const queue = strip(state.queue);
+  const activeMatches = Boolean(
+    state.track && (matches(state.track) || state.info?.track_id === libraryTrackId),
+  );
+  if (activeMatches && state.track) matchedRef ??= state.track.ref;
+  bumpStreamRevision(libraryTrackId, matchedRef);
+  if (queue !== state.queue || activeMatches) {
+    const nextTrack = activeMatches
+      ? (queue[state.index] ?? (state.track ? { ...state.track, file: null, unavailable: undefined } : null))
+      : state.track;
+    setState({
+      ...(queue !== state.queue ? { queue } : {}),
+      ...(activeMatches ? { track: nextTrack, info: null, error: null } : {}),
+    });
+  }
+  return matchedRef;
 }
 
 export function clearAudio(a: HTMLAudioElement) {

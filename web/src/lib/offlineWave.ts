@@ -25,7 +25,7 @@ export const WAVE_SIZES = WAVE_PRESETS;
 export const MAX_WAVE_RESERVE = 500;
 const EST_TRACK_BYTES = Math.round(3.5 * 1024 * 1024);
 const MAX_SINGLE_TRACK_BYTES = 64 * 1024 * 1024;
-const RESERVE_BATCH_LIMIT = 50;
+const RESERVE_BATCH_MIN = 15;
 const MAX_EXCLUDE_REFS = 1450;
 const TOP_UP_DEBOUNCE_MS = 8_000;
 const RETRY_MS = 5 * 60 * 1000;
@@ -548,7 +548,7 @@ async function download(active: Scope, track: WaveTrackOut, signal: AbortSignal)
   const ref = track.library_track_id ? `lib:${track.library_track_id}` : track.ref;
   const info = await api.listen(ref, signal, undefined, true);
   // Compact `q=mobile` (~160 kbps Opus/AAC): ~3.3 MB per track instead of 7.5–35 MB raw files.
-  const response = await hubFetch(`${listenStreamUrl(ref)}&q=mobile`, {
+  const response = await hubFetch(`${listenStreamUrl(ref, undefined, info.file_uid)}&q=mobile`, {
     signal,
     background: true,
     cache: 'no-store',
@@ -655,7 +655,7 @@ export async function refreshWaveReserve(force = false) {
         if (remaining <= 0) return;
 
         active.attemptedAt = Date.now();
-        const batchAsk = Math.min(80, Math.max(RESERVE_BATCH_LIMIT, remaining * 2));
+        const batchAsk = Math.min(80, Math.max(RESERVE_BATCH_MIN, remaining * 3));
         const candidates = await api.waveReserve(
           { limit: batchAsk, exclude: buildExcludeList(saved, roundExcluded), session_id: active.session },
           signal,
@@ -719,13 +719,14 @@ export async function refreshWaveReserve(force = false) {
                 { track: compactTrack(track), info: readyCopy.info, bytes: readyCopy.blob.size, type: readyCopy.type, pendingDeleteAt: null },
               ],
             });
-            void cacheWaveCover(track);
-            added++;
-            roundAdded++;
             if (!stored) {
+              await deleteEntryFile(active.account, track.ref);
               problem = 'Память браузера для списка запаса заполнена — уменьшите число треков';
               return;
             }
+            void cacheWaveCover(track);
+            added++;
+            roundAdded++;
           } catch (e) {
             await deleteEntryFile(active.account, track.ref);
             throw e;

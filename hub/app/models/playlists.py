@@ -58,6 +58,7 @@ class Playlist(Base):
     # «Любимое»: what it was last made from (`favorites_liked.project_liked`): the same inputs make the same list
     projected_from: Mapped[str | None] = mapped_column(String(64))
     is_public: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    mix_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
 
 
 class SavedPlaylist(Base):
@@ -83,6 +84,7 @@ class PlaylistItem(Base):
     track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), index=True)
     position: Mapped[int] = mapped_column(Integer)
     added_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    mix_transition: Mapped[dict[str, str | int] | None] = mapped_column(JSONB, nullable=True)
 
 
 class PlaybackQueueItem(Base):

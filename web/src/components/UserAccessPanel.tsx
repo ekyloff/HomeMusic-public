@@ -14,11 +14,16 @@ export type ParsedQuota = { ok: true; value: number | null } | { ok: false };
 
 /** Parse an integer quota input (`quota_tracks`, `quota_upload_files`). Empty string clears override (`null`). */
 export function parseIntQuota(raw: string, max: number): ParsedQuota {
+  return parseRangeIntQuota(raw, 0, max);
+}
+
+/** Parse a bounded integer quota input (e.g. `quota_tg_share_tracks` in `5..100`). Empty string clears override (`null`). */
+export function parseRangeIntQuota(raw: string, min: number, max: number): ParsedQuota {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
   if (!/^\d+$/.test(trimmed)) return { ok: false };
   const n = Number(trimmed);
-  if (!Number.isSafeInteger(n) || n < 0 || n > max) return { ok: false };
+  if (!Number.isSafeInteger(n) || n < min || n > max) return { ok: false };
   return { ok: true, value: n };
 }
 
@@ -63,6 +68,7 @@ export function UserAccessEditor({
   const [qDlGb, setQDlGb] = useState(() => (u.quotas?.overrides.quota_download_gb != null ? String(u.quotas.overrides.quota_download_gb) : ''));
   const [qUpGb, setQUpGb] = useState(() => (u.quotas?.overrides.quota_upload_gb != null ? String(u.quotas.overrides.quota_upload_gb) : ''));
   const [qUpFiles, setQUpFiles] = useState(() => (u.quotas?.overrides.quota_upload_files != null ? String(u.quotas.overrides.quota_upload_files) : ''));
+  const [qTgTracks, setQTgTracks] = useState(() => (u.quotas?.overrides.quota_tg_share_tracks != null ? String(u.quotas.overrides.quota_tg_share_tracks) : ''));
   const [saving, setSaving] = useState(false);
 
   const specs = u.available_permissions ?? [];
@@ -85,6 +91,7 @@ export function UserAccessEditor({
       quota_download_gb: number | null;
       quota_upload_gb: number | null;
       quota_upload_files: number | null;
+      quota_tg_share_tracks: number | null;
     } | null = null;
 
     if (editQuotas) {
@@ -92,8 +99,9 @@ export function UserAccessEditor({
       const dlGb = parseFloatQuota(qDlGb, 5000);
       const upGb = parseFloatQuota(qUpGb, 1000);
       const upFiles = parseIntQuota(qUpFiles, 100_000);
-      if (!tracks.ok || !dlGb.ok || !upGb.ok || !upFiles.ok) {
-        toast('Проверьте значения лимитов: допускаются неотрицательные числа в пределах лимита', 'error');
+      const tgTracks = parseRangeIntQuota(qTgTracks, 5, 100);
+      if (!tracks.ok || !dlGb.ok || !upGb.ok || !upFiles.ok || !tgTracks.ok) {
+        toast('Проверьте значения лимитов: в Telegram допустимо от 5 до 100 треков, остальные числа неотрицательные', 'error');
         return;
       }
       quotasPayload = {
@@ -101,6 +109,7 @@ export function UserAccessEditor({
         quota_download_gb: dlGb.value,
         quota_upload_gb: upGb.value,
         quota_upload_files: upFiles.value,
+        quota_tg_share_tracks: tgTracks.value,
       };
     }
 
@@ -123,8 +132,12 @@ export function UserAccessEditor({
       setQDlGb(ov?.quota_download_gb != null ? String(ov.quota_download_gb) : '');
       setQUpGb(ov?.quota_upload_gb != null ? String(ov.quota_upload_gb) : '');
       setQUpFiles(ov?.quota_upload_files != null ? String(ov.quota_upload_files) : '');
+      setQTgTracks(ov?.quota_tg_share_tracks != null ? String(ov.quota_tg_share_tracks) : '');
       syncUserCaches(u.id, updated);
-      if (isSelf) void refreshSession();
+      if (isSelf) {
+        void queryClient.invalidateQueries({ queryKey: qk.system.telegram() });
+        void refreshSession();
+      }
       onUpdated?.(updated);
     }
   };
@@ -263,6 +276,19 @@ export function UserAccessEditor({
                   placeholder="по умолчанию"
                   value={qUpFiles}
                   onChange={(e) => setQUpFiles(e.target.value)}
+                />
+              </label>
+              <label className="col-span-2 space-y-1">
+                <span className="block text-muted">Отправка в Telegram за раз (5–100 треков, сейчас {q.tg_share_tracks_limit ?? 10})</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={100}
+                  step={1}
+                  className="input h-9 text-sm"
+                  placeholder="по умолчанию для роли"
+                  value={qTgTracks}
+                  onChange={(e) => setQTgTracks(e.target.value)}
                 />
               </label>
             </div>

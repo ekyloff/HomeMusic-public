@@ -9,6 +9,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     column,
     func,
     literal_column,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -50,6 +52,8 @@ class Lyrics(Base):
 
     track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), primary_key=True)
     variant_id: Mapped[int | None] = mapped_column(ForeignKey("lyrics_variants.id", ondelete="SET NULL"), index=True)
+    text_id: Mapped[int | None] = mapped_column(ForeignKey("lyric_texts.id", ondelete="SET NULL"), index=True)
+    timing_id: Mapped[int | None] = mapped_column(ForeignKey("lyric_timings.id", ondelete="SET NULL"), index=True)
     kind: Mapped[LyricsKind] = mapped_column(String(8), index=True)
     source: Mapped[str | None] = mapped_column(String(16))  # file/lrclib/netease/ovh
     # [{"t": ms, "text": str, "end"?: ms, "words"?: [{"t": ms, "text": str}]}] — a timed text
@@ -58,6 +62,7 @@ class Lyrics(Base):
     search_text: Mapped[str | None] = mapped_column(Text)  # the whole text, case-folded: the search inside lyrics
     offset_ms: Mapped[int] = mapped_column(Integer, default=0)  # the user's shift of the timings
     pinned: Mapped[bool] = mapped_column(Boolean, default=False)  # chosen by hand: the search leaves it alone
+    text_pinned: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -85,6 +90,79 @@ class LyricsVariant(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class LyricText(Base):
+    """Canonical cleaned song words per track, decoupled from karaoke timestamps."""
+
+    __tablename__ = "lyric_texts"
+    __table_args__ = (UniqueConstraint("track_id", "norm_hash", name="uq_lyric_texts_track_norm"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), index=True)
+    norm_hash: Mapped[str] = mapped_column(String(32))
+    lines_text: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    stripped_ads: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    sources: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    is_manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    has_censor_masks: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    vocal_match: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class LyricTiming(Base):
+    """Karaoke / timestamp layer attached to a canonical `LyricText` and scored against vocal audio."""
+
+    __tablename__ = "lyric_timings"
+    __table_args__ = (UniqueConstraint("text_id", "source", "digest", name="uq_lyric_timings_content"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), index=True)
+    text_id: Mapped[int] = mapped_column(ForeignKey("lyric_texts.id", ondelete="CASCADE"), index=True)
+    source: Mapped[str] = mapped_column(String(16))
+    file_uid: Mapped[str | None] = mapped_column(String(36))
+    kind: Mapped[LyricsKind] = mapped_column(String(8))
+    digest: Mapped[str] = mapped_column(String(64))
+    lines_json: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list)
+    has_duet_bg: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    offset_ms: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    drift_iqr_ms: Mapped[int | None] = mapped_column(Integer)
+    anchored_lines: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    score: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class LyricLabItem(Base):
+    """Shadow «Before / After» audition item for the Admin Lyrics Lab stand."""
+
+    __tablename__ = "lyric_lab_items"
+
+    track_id: Mapped[int] = mapped_column(ForeignKey("tracks.id", ondelete="CASCADE"), primary_key=True)
+    bucket: Mapped[str] = mapped_column(String(24), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
+    before_kind: Mapped[str] = mapped_column(String(8), default="none")
+    before_source: Mapped[str | None] = mapped_column(String(16))
+    before_offset_ms: Mapped[int] = mapped_column(Integer, default=0)
+    before_vocal_match: Mapped[float | None] = mapped_column(Float)
+    before_drift_iqr_ms: Mapped[int | None] = mapped_column(Integer)
+    before_lines_json: Mapped[list[dict[str, object]] | None] = mapped_column(JSONB)
+    before_plain: Mapped[str | None] = mapped_column(Text)
+    after_text_id: Mapped[int | None] = mapped_column(ForeignKey("lyric_texts.id", ondelete="SET NULL"))
+    after_timing_id: Mapped[int | None] = mapped_column(ForeignKey("lyric_timings.id", ondelete="SET NULL"))
+    after_kind: Mapped[str] = mapped_column(String(8), default="none")
+    after_text_sources: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    after_timing_source: Mapped[str | None] = mapped_column(String(16))
+    after_offset_ms: Mapped[int] = mapped_column(Integer, default=0)
+    after_vocal_match: Mapped[float | None] = mapped_column(Float)
+    after_drift_iqr_ms: Mapped[int | None] = mapped_column(Integer)
+    after_lines_json: Mapped[list[dict[str, object]] | None] = mapped_column(JSONB)
+    after_plain: Mapped[str | None] = mapped_column(Text)
+    stripped_ads: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    preview_ms: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    summary: Mapped[str] = mapped_column(Text, default="", server_default="")
+    verdict: Mapped[str | None] = mapped_column(String(16))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class LyricsSourceRead(Base):
     """The latest lookup of a source for the recording's current identifiers."""
 
@@ -94,6 +172,8 @@ class LyricsSourceRead(Base):
     source: Mapped[str] = mapped_column(String(16), primary_key=True)
     query_key: Mapped[str] = mapped_column(String(64))
     variant_id: Mapped[int | None] = mapped_column(ForeignKey("lyrics_variants.id", ondelete="SET NULL"), index=True)
+    text_id: Mapped[int | None] = mapped_column(ForeignKey("lyric_texts.id", ondelete="SET NULL"), index=True)
+    timing_id: Mapped[int | None] = mapped_column(ForeignKey("lyric_timings.id", ondelete="SET NULL"), index=True)
     status: Mapped[LyricsReadStatus] = mapped_column(String(12))
     checked_at: Mapped[datetime] = mapped_column(DateTime)
 

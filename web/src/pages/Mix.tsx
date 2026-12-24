@@ -10,6 +10,12 @@ import { useHubQuery } from '../lib/query';
 import { qk } from '../lib/queryKeys';
 import { isCommittedEnter } from '../lib/keys';
 import { navigate, useRoute } from '../lib/router';
+import {
+  artistIdentityKey,
+  dedupeOnboardingArtists,
+  findPickedArtistRef,
+  type OnboardingAlikeRow,
+} from '../lib/onboardingArtists';
 import { tastePicked } from '../lib/taste';
 import { attempt, toast } from '../lib/ui';
 import { startWave } from '../lib/wave';
@@ -22,13 +28,6 @@ import { startWave } from '../lib/wave';
 const PICK_MIN = 3;
 /** How many rows «Похожие на …» stand at once: those of the latest picks. */
 const ROWS = 3;
-
-interface Alike {
-  ref: string;
-  name: string;
-  /** not known yet: asked */
-  artists?: CatalogArtist[];
-}
 
 /** An artist to pick: the round photo with a check on it once picked, the name under it. */
 function ArtistTile({ a, on, onToggle, className }: { a: CatalogArtist; on: boolean; onToggle: () => void; className?: string }) {
@@ -71,7 +70,7 @@ export function TastePage() {
     queryFn: (s) => api.tasteOnboarding(dq || undefined, s),
   });
   const [picked, setPicked] = useState<Map<string, string>>(new Map());
-  const [alike, setAlike] = useState<Alike[]>([]);
+  const [alike, setAlike] = useState<OnboardingAlikeRow[]>([]);
   const [busy, setBusy] = useState(false);
   const [seeded, setSeeded] = useState(false);
 
@@ -86,19 +85,22 @@ export function TastePage() {
   const map = useArtistMap(center?.ref, view === 'map');
 
   const toggle = (a: { ref: string; name: string }) => {
-    if (picked.has(a.ref)) {
+    const existingRef = findPickedArtistRef(picked, a);
+    if (existingRef !== undefined) {
+      const targetKey = artistIdentityKey(a.name);
       setPicked((prev) => {
         const next = new Map(prev);
-        next.delete(a.ref);
+        next.delete(existingRef);
         return next;
       });
-      setAlike((rows) => rows.filter((r) => r.ref !== a.ref));
+      setAlike((rows) => rows.filter((r) => r.ref !== existingRef && r.ref !== a.ref && artistIdentityKey(r.name) !== targetKey));
       return;
     }
+    const targetKey = artistIdentityKey(a.name);
     setPicked((prev) => new Map(prev).set(a.ref, a.name));
     setCenter({ ref: a.ref, name: a.name });
     if (view === 'map') setQ(''); // found and picked: back to the map, now around them
-    setAlike((rows) => [{ ref: a.ref, name: a.name }, ...rows.filter((r) => r.ref !== a.ref)]);
+    setAlike((rows) => [{ ref: a.ref, name: a.name }, ...rows.filter((r) => r.ref !== a.ref && artistIdentityKey(r.name) !== targetKey)]);
     // a row that the catalog has nobody for, or did not answer about, is not shown — the pick itself stands
     api.tasteSimilar(a.ref).then(
       (artists) => setAlike((rows) => rows.map((r) => (r.ref === a.ref ? { ...r, artists } : r))),
@@ -126,7 +128,9 @@ export function TastePage() {
 
   const left = PICK_MIN - picked.size;
   const mapped = view === 'map' && !!center && !dq;
-  const rows = dq || mapped ? [] : alike.filter((r) => r.artists?.length).slice(0, ROWS);
+  const deduped = dedupeOnboardingArtists(dq || mapped ? [] : alike, res.data?.suggestions ?? [], ROWS);
+  const rows = deduped.rows;
+  const visibleSuggestions = deduped.suggestions;
   const title = res.data?.source === 'server' ? 'Слушают на этом сервере' : res.data?.source === 'chart' ? 'Популярное' : null;
   return (
     <div>
@@ -181,7 +185,7 @@ export function TastePage() {
             <ArtistMapPanel
               artist={map.data.center}
               action={
-                picked.has(map.data.center.ref) ? (
+                findPickedArtistRef(picked, map.data.center) !== undefined ? (
                   <button type="button" onClick={() => toggle(map.data!.center)} title="Снять отметку" className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] font-semibold text-accent transition hover:bg-fg/5">
                     <Icon name="check" size={15} stroke={3} />
                     Отмечен
@@ -203,8 +207,8 @@ export function TastePage() {
             Похожие на <span className="text-fg">{r.name}</span>
           </h2>
           <div className="no-scrollbar flex gap-2 overflow-x-auto px-4 pb-1 pt-3">
-            {r.artists!.map((a) => (
-              <ArtistTile key={a.ref} a={a} on={picked.has(a.ref)} onToggle={() => toggle(a)} className="w-24 shrink-0" />
+            {r.artists.map((a) => (
+              <ArtistTile key={a.ref} a={a} on={findPickedArtistRef(picked, a) !== undefined} onToggle={() => toggle(a)} className="w-24 shrink-0" />
             ))}
           </div>
         </section>
@@ -214,15 +218,15 @@ export function TastePage() {
         <SkeletonRows n={6} />
       ) : res.error ? (
         <ErrorState text={res.error} onRetry={() => res.reload()} />
-      ) : !res.data?.suggestions.length ? (
+      ) : !visibleSuggestions.length ? (
         <p className="px-4 py-8 text-center text-muted">{dq ? 'Никого не нашли — попробуйте другое написание' : 'Найдите исполнителя по имени — строка поиска выше'}</p>
       ) : (
         <section aria-label={title ?? 'Найденные исполнители'} className="pt-5">
           {title && <h2 className="px-4 text-sm font-semibold text-muted">{title}</h2>}
           <ul className="grid grid-cols-3 gap-x-2 gap-y-4 px-4 pb-4 pt-3 min-[560px]:grid-cols-4 min-[800px]:grid-cols-5 min-[1100px]:grid-cols-7">
-            {res.data.suggestions.map((a) => (
+            {visibleSuggestions.map((a) => (
               <li key={a.ref}>
-                <ArtistTile a={a} on={picked.has(a.ref)} onToggle={() => toggle(a)} className="w-full" />
+                <ArtistTile a={a} on={findPickedArtistRef(picked, a) !== undefined} onToggle={() => toggle(a)} className="w-full" />
               </li>
             ))}
           </ul>

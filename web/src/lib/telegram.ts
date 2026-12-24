@@ -11,6 +11,8 @@ export interface TelegramStatus {
   chat_name?: string | null;
   /** «Отправить в Telegram» sends the track's text with it */
   with_lyrics?: boolean;
+  /** Per-user quota (5..100) for tracks attached to a shared playlist or album */
+  max_tracks?: number;
 }
 
 /** A chat the bot can send to. */
@@ -97,8 +99,8 @@ export async function deliverToTelegram(tracks: readonly ShareTrack[], { withLyr
   }
 }
 
-/** Sends a Hub playlist as one Telegram message: cover + buttons (0 tracks), single audio + buttons (1 track),
- * or an audio media group (2..5 tracks). */
+/** Sends a Hub playlist to Telegram: cover + buttons (0 tracks), single audio + buttons (1 track),
+ * or batched audio media groups (`<= 10` tracks per group, up to the user's `5..100` quota). */
 export async function deliverPlaylistToTelegram(
   playlistId: string,
   name: string,
@@ -115,6 +117,38 @@ export async function deliverPlaylistToTelegram(
     toast(`Отправляю ${to}: плейлист «${name}»${suffix}…`, 'info', undefined, true);
     const r = await attempt(() => api.telegramSendPlaylist({
       playlist_id: playlistId,
+      track_ids: [...trackIds],
+      chat: chatId,
+      anonymous,
+    }));
+    if (r && !session.aborted) {
+      const sentNote = r.tracks_sent > 0 ? ` · ${tracksWord(r.tracks_sent)}` : '';
+      const lightNote = r.light ? ' (часть сжата до лимита 50 МБ)' : '';
+      toast(`Отправлено ${to}: «${r.name}»${sentNote}${lightNote}`, 'success', undefined, true);
+    }
+  } finally {
+    sending = false;
+  }
+}
+
+/** Sends an album (catalog release or library album) to Telegram with 0..max_tracks selected tracks. */
+export async function deliverAlbumToTelegram(
+  target: { albumRef?: string | null; ndAlbumId?: string | null },
+  name: string,
+  trackIds: readonly number[],
+  { anonymous = false, chat = null }: Omit<DeliveryOptions, 'withLyrics'> = {},
+): Promise<void> {
+  const session = apiSessionSignal();
+  const to = chat && chat.kind !== 'private' ? `в «${chat.title}»` : 'в Telegram';
+  const chatId = chat?.kind === 'private' ? null : chat?.id ?? null;
+  if (sending) return void toast('Предыдущая отправка в Telegram ещё идёт', 'info', undefined, true);
+  sending = true;
+  try {
+    const suffix = trackIds.length ? ` (${tracksWord(trackIds.length)})` : '';
+    toast(`Отправляю ${to}: альбом «${name}»${suffix}…`, 'info', undefined, true);
+    const r = await attempt(() => api.telegramSendAlbum({
+      album_ref: target.albumRef ?? null,
+      nd_album_id: target.ndAlbumId ?? null,
       track_ids: [...trackIds],
       chat: chatId,
       anonymous,

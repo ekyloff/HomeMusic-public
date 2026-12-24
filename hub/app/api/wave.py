@@ -84,5 +84,5 @@ async def next_(session_id: str, body: WaveNextIn, user: User = Depends(current_
 @router.post("/reserve", response_model=list[WaveTrackOut])
 async def reserve(body: WaveReserveIn, user: User = Depends(current_user),
                   s: AsyncSession = Depends(get_session, scope="function")):
-    cands = await wave_picking.reserve(s, user, body.limit, set(body.exclude), body.session_id)
+    cands = await wave_picking.reserve(None, user, body.limit, set(body.exclude), body.session_id)
     return await track_outs(s, cands, user.id)

@@ -167,6 +167,7 @@ async def onboarding(q: str | None = Query(None, max_length=100), user: User = D
                 source = "chart"
             except EXTERNAL_ERRORS as e:
                 log.debug("onboarding: deezer chart unavailable: %r", e)
+    suggestions = [a for a in suggestions if artist_cards.is_real_artist_name(a.name)]
     needed = not st.artists_json and not await core.has_history(s, user.id)
     # picks made before an artist's records were tied together come back at the artist's one address
     at = await artists.addresses(s, [a.get("ref") for a in st.artists_json or []])
@@ -193,7 +194,10 @@ async def similar(ref: str = Query(max_length=64), user: User = Depends(current_
     found = interleave([x for x in lists if not isinstance(x, BaseException)])
     seen: set[str] = set()  # whom several of the records are like, once — by the name: two catalogs, one artist
     found = [a for a in found if not (artists.key(a.name) in seen or seen.add(artists.key(a.name)))]
-    return [a for a in await artist_cards.shown(s, found) if a.ref not in theirs]
+    return [
+        a for a in await artist_cards.shown(s, found)
+        if a.ref not in theirs and artist_cards.is_real_artist_name(a.name)
+    ]
 
 
 MAP_ASKED = 60  # of Last.fm's nearest asked for: some the catalog does not know

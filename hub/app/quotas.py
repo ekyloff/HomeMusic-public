@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from dataclasses import dataclass
+from typing import TypedDict
 
 from fastapi import HTTPException
 from sqlalchemy import func, or_, select
@@ -17,22 +18,25 @@ from app.permissions import UserRole, effective_role
 
 GB = 1024 * 1024 * 1024
 SERVER_MIN_FREE_GB = 45.0
+MIN_TG_SHARE_TRACKS = 5
+MAX_TG_SHARE_TRACKS = 100
 
 
 @dataclass(frozen=True)
 class QuotaLimits:
-    """0 means unlimited."""
+    """0 means unlimited (except `tg_share_tracks`, which is always clamped to `5..100`)."""
 
     tracks: int
     download_gb: float
     upload_gb: float
     upload_files: int
+    tg_share_tracks: int = 10
 
 
 ROLE_DEFAULTS: dict[UserRole, QuotaLimits] = {
-    "user": QuotaLimits(tracks=15_000, download_gb=30.0, upload_gb=2.0, upload_files=200),
-    "moderator": QuotaLimits(tracks=0, download_gb=60.0, upload_gb=10.0, upload_files=1_000),
-    "admin": QuotaLimits(tracks=0, download_gb=0.0, upload_gb=0.0, upload_files=0),
+    "user": QuotaLimits(tracks=15_000, download_gb=30.0, upload_gb=2.0, upload_files=200, tg_share_tracks=10),
+    "moderator": QuotaLimits(tracks=0, download_gb=60.0, upload_gb=10.0, upload_files=1_000, tg_share_tracks=30),
+    "admin": QuotaLimits(tracks=0, download_gb=0.0, upload_gb=0.0, upload_files=0, tg_share_tracks=100),
 }
 
 
@@ -44,16 +48,31 @@ class QuotaUsage:
     upload_files: int
 
 
+def clamp_tg_share_tracks(value: int | None, default: int) -> int:
+    if value is None:
+        return default
+    return max(MIN_TG_SHARE_TRACKS, min(MAX_TG_SHARE_TRACKS, int(value)))
+
+
 def limits_for(user: User) -> QuotaLimits:
     role = effective_role(user)
     base = ROLE_DEFAULTS[role]
+    raw_tg = getattr(user, "quota_tg_share_tracks", None)
+    tg_tracks = clamp_tg_share_tracks(raw_tg, base.tg_share_tracks)
     if role == "admin":
-        return base
+        return QuotaLimits(
+            tracks=base.tracks,
+            download_gb=base.download_gb,
+            upload_gb=base.upload_gb,
+            upload_files=base.upload_files,
+            tg_share_tracks=tg_tracks,
+        )
     return QuotaLimits(
         tracks=base.tracks if user.quota_tracks is None else max(0, int(user.quota_tracks)),
         download_gb=base.download_gb if user.quota_download_gb is None else max(0.0, float(user.quota_download_gb)),
         upload_gb=base.upload_gb if user.quota_upload_gb is None else max(0.0, float(user.quota_upload_gb)),
         upload_files=base.upload_files if user.quota_upload_files is None else max(0, int(user.quota_upload_files)),
+        tg_share_tracks=tg_tracks,
     )
 
 
@@ -171,7 +190,28 @@ async def check_upload_quota(s: AsyncSession, user: User, adding_bytes: int = 0,
         )
 
 
-async def quota_summary(s: AsyncSession, user: User) -> dict[str, object]:
+class QuotaOverridesDict(TypedDict):
+    quota_tracks: int | None
+    quota_download_gb: float | None
+    quota_upload_gb: float | None
+    quota_upload_files: int | None
+    quota_tg_share_tracks: int | None
+
+
+class QuotaSummaryDict(TypedDict):
+    tracks_used: int
+    tracks_limit: int
+    download_gb_used: float
+    download_gb_limit: float
+    upload_gb_used: float
+    upload_gb_limit: float
+    upload_files_used: int
+    upload_files_limit: int
+    tg_share_tracks_limit: int
+    overrides: QuotaOverridesDict
+
+
+async def quota_summary(s: AsyncSession, user: User) -> QuotaSummaryDict:
     lim = limits_for(user)
     u = await usage_for(s, user.id)
     return {
@@ -183,10 +223,12 @@ async def quota_summary(s: AsyncSession, user: User) -> dict[str, object]:
         "upload_gb_limit": lim.upload_gb,
         "upload_files_used": u.upload_files,
         "upload_files_limit": lim.upload_files,
+        "tg_share_tracks_limit": lim.tg_share_tracks,
         "overrides": {
             "quota_tracks": user.quota_tracks,
             "quota_download_gb": user.quota_download_gb,
             "quota_upload_gb": user.quota_upload_gb,
             "quota_upload_files": user.quota_upload_files,
+            "quota_tg_share_tracks": getattr(user, "quota_tg_share_tracks", None),
         },
     }

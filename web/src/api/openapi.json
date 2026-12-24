@@ -2447,6 +2447,22 @@
        "default": false,
        "title": "Fresh"
       }
+     },
+     {
+      "name": "v",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "V"
+      }
      }
     ],
     "responses": {
@@ -7579,6 +7595,49 @@
     }
    }
   },
+  "/api/playlists/peaks/{track_id}": {
+   "get": {
+    "tags": [
+     "playlists"
+    ],
+    "summary": "Playlist Track Peaks",
+    "description": "160-bar normalized waveform envelope of a library track's main audio file for the Playlist Mix transition sheet.",
+    "operationId": "playlist_track_peaks_api_playlists_peaks__track_id__get",
+    "parameters": [
+     {
+      "name": "track_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "title": "Track Id"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PlaylistPeaksOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/playlists/{playlist_id}": {
    "get": {
     "tags": [
@@ -7695,6 +7754,121 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/PlaylistOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/playlists/{playlist_id}/mix": {
+   "put": {
+    "tags": [
+     "playlists"
+    ],
+    "summary": "Set Mix",
+    "description": "Toggle Spotify-style BPM & harmonic key Mix transitions on a user playlist.",
+    "operationId": "set_mix_api_playlists__playlist_id__mix_put",
+    "parameters": [
+     {
+      "name": "playlist_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Playlist Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PlaylistMixIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PlaylistOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/playlists/{playlist_id}/transitions/{track_id}": {
+   "put": {
+    "tags": [
+     "playlists"
+    ],
+    "summary": "Set Transition",
+    "description": "Save or reset the outgoing transition envelope & bar length after `track_id` in this playlist.",
+    "operationId": "set_transition_api_playlists__playlist_id__transitions__track_id__put",
+    "parameters": [
+     {
+      "name": "playlist_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Playlist Id"
+      }
+     },
+     {
+      "name": "track_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "title": "Track Id"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PlaylistTransitionIn"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PlaylistTransitionOut"
         }
        }
       }
@@ -12676,6 +12850,47 @@
     }
    }
   },
+  "/api/telegram/send-album": {
+   "post": {
+    "tags": [
+     "telegram"
+    ],
+    "summary": "Send Album",
+    "operationId": "send_album_api_telegram_send_album_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TelegramSendAlbumIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TelegramSentPlaylistOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/admin/insights/overview": {
    "get": {
     "tags": [
@@ -14027,7 +14242,7 @@
      "lyrics"
     ],
     "summary": "Reset",
-    "description": "Forget the choice made by hand («no lyrics for this track», another source's text) and look for the text\nagain, as for a new track.",
+    "description": "Forget manual overrides or stale AI timing layers, re-probe sources, and queue fresh GPU vocal alignment.",
     "operationId": "reset_api_lyrics_reset_post",
     "requestBody": {
      "content": {
@@ -14088,6 +14303,59 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/LyricsOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/passport": {
+   "get": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Get Passport",
+    "description": "Provenance summary and factual 5-stage processing timeline for a track's active lyrics.",
+    "operationId": "get_passport_api_lyrics_passport_get",
+    "parameters": [
+     {
+      "name": "track_id",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "title": "Track Id"
+      }
+     },
+     {
+      "name": "lang",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "default": "ru",
+       "title": "Lang"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricsPassportOut"
         }
        }
       }
@@ -14779,7 +15047,7 @@
      "links"
     ],
     "summary": "Open Link",
-    "description": "A «HomeMusic» link someone shared, opened here: a Hub playlist, a track in this library, else in the catalog,\nelse the words to search by.",
+    "description": "A «HomeMusic» link someone shared, opened here: a Hub playlist, an album, a track in this library, else in the\ncatalog, else the words to search by.",
     "operationId": "open_link_api_links_open_get",
     "parameters": [
      {
@@ -14899,6 +15167,40 @@
         }
        ],
        "title": "Pl"
+      }
+     },
+     {
+      "name": "album",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "pattern": "^(\\d{1,18}|(lib|dz|sp|ym|am):[A-Za-z0-9_-]{1,96})$"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Album"
+      }
+     },
+     {
+      "name": "nd_album",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string",
+         "pattern": "^[A-Za-z0-9_-]{1,96}$"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Nd Album"
       }
      }
     ],
@@ -19515,6 +19817,360 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/CommunityMapOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab": {
+   "get": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Get Lab Overview",
+    "operationId": "get_lab_overview_api_lyrics_lab_get",
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/search-tracks": {
+   "get": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Search Lab Tracks",
+    "operationId": "search_lab_tracks_api_lyrics_lab_search_tracks_get",
+    "parameters": [
+     {
+      "name": "q",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "title": "Q"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "array",
+         "items": {
+          "$ref": "#/components/schemas/LabSearchHitOut"
+         },
+         "title": "Response Search Lab Tracks Api Lyrics Lab Search Tracks Get"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/run": {
+   "post": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Run Lab Stand",
+    "operationId": "run_lab_stand_api_lyrics_lab_run_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LabRunIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/add-track": {
+   "post": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Add Track To Lab",
+    "operationId": "add_track_to_lab_api_lyrics_lab_add_track_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LabAddTrackIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/verdict": {
+   "post": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Save Lab Verdict",
+    "operationId": "save_lab_verdict_api_lyrics_lab_verdict_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LabVerdictIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/pick-timing": {
+   "post": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Pick Lab Timing",
+    "operationId": "pick_lab_timing_api_lyrics_lab_pick_timing_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LabPickTimingIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/apply": {
+   "post": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Apply Lab Track",
+    "operationId": "apply_lab_track_api_lyrics_lab_apply_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LabApplyIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/apply-batch": {
+   "post": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Apply Lab Batch",
+    "operationId": "apply_lab_batch_api_lyrics_lab_apply_batch_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LabApplyBatchIn"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/lyrics/lab/auto-v2": {
+   "put": {
+    "tags": [
+     "lyrics"
+    ],
+    "summary": "Toggle Auto V2",
+    "operationId": "toggle_auto_v2_api_lyrics_lab_auto_v2_put",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/LabAutoV2In"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/LyricLabOverviewOut"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
         }
        }
       }
@@ -27121,6 +27777,28 @@
        }
       ],
       "title": "Music End Ms"
+     },
+     "bpm": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Bpm"
+     },
+     "musical_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Musical Key"
      }
     },
     "type": "object",
@@ -27133,7 +27811,9 @@
      "loudness_lufs",
      "sample_peak",
      "music_start_ms",
-     "music_end_ms"
+     "music_end_ms",
+     "bpm",
+     "musical_key"
     ],
     "title": "FileOut",
     "description": "The file a track of the library plays from, as a list and the player say it: where it came from (a provider;\n\"upload\"), what it is (mp3, flac, opus…), its bitrate, and what it sounds like when that is less than it says\n(`library.probe.sounds_like`)."
@@ -35644,6 +36324,295 @@
     ],
     "title": "KeyIn"
    },
+   "LabAddTrackIn": {
+    "properties": {
+     "track_id": {
+      "type": "integer",
+      "title": "Track Id"
+     }
+    },
+    "type": "object",
+    "required": [
+     "track_id"
+    ],
+    "title": "LabAddTrackIn"
+   },
+   "LabApplyBatchIn": {
+    "properties": {
+     "include_unreviewed": {
+      "type": "boolean",
+      "title": "Include Unreviewed",
+      "default": false
+     }
+    },
+    "type": "object",
+    "title": "LabApplyBatchIn"
+   },
+   "LabApplyIn": {
+    "properties": {
+     "track_id": {
+      "type": "integer",
+      "title": "Track Id"
+     }
+    },
+    "type": "object",
+    "required": [
+     "track_id"
+    ],
+    "title": "LabApplyIn"
+   },
+   "LabAutoV2In": {
+    "properties": {
+     "enabled": {
+      "type": "boolean",
+      "title": "Enabled"
+     }
+    },
+    "type": "object",
+    "required": [
+     "enabled"
+    ],
+    "title": "LabAutoV2In"
+   },
+   "LabPickTimingIn": {
+    "properties": {
+     "track_id": {
+      "type": "integer",
+      "title": "Track Id"
+     },
+     "timing_id": {
+      "type": "integer",
+      "title": "Timing Id"
+     }
+    },
+    "type": "object",
+    "required": [
+     "track_id",
+     "timing_id"
+    ],
+    "title": "LabPickTimingIn"
+   },
+   "LabRunIn": {
+    "properties": {
+     "per_bucket": {
+      "type": "integer",
+      "maximum": 25.0,
+      "minimum": 2.0,
+      "title": "Per Bucket",
+      "default": 10
+     },
+     "reset": {
+      "type": "boolean",
+      "title": "Reset",
+      "default": false
+     }
+    },
+    "type": "object",
+    "title": "LabRunIn"
+   },
+   "LabSearchHitOut": {
+    "properties": {
+     "track_id": {
+      "type": "integer",
+      "title": "Track Id"
+     },
+     "artist": {
+      "type": "string",
+      "title": "Artist"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "album": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Album"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "word",
+       "synced",
+       "plain",
+       "none"
+      ],
+      "title": "Kind",
+      "default": "none"
+     },
+     "in_lab": {
+      "type": "boolean",
+      "title": "In Lab",
+      "default": false
+     }
+    },
+    "type": "object",
+    "required": [
+     "track_id",
+     "artist",
+     "title",
+     "album",
+     "kind",
+     "in_lab"
+    ],
+    "title": "LabSearchHitOut"
+   },
+   "LabStatsOut": {
+    "properties": {
+     "total_filed": {
+      "type": "integer",
+      "title": "Total Filed"
+     },
+     "word_count": {
+      "type": "integer",
+      "title": "Word Count"
+     },
+     "synced_count": {
+      "type": "integer",
+      "title": "Synced Count"
+     },
+     "plain_count": {
+      "type": "integer",
+      "title": "Plain Count"
+     },
+     "none_count": {
+      "type": "integer",
+      "title": "None Count"
+     },
+     "locked_synced_count": {
+      "type": "integer",
+      "title": "Locked Synced Count"
+     }
+    },
+    "type": "object",
+    "required": [
+     "total_filed",
+     "word_count",
+     "synced_count",
+     "plain_count",
+     "none_count",
+     "locked_synced_count"
+    ],
+    "title": "LabStatsOut"
+   },
+   "LabTimingOptionOut": {
+    "properties": {
+     "timing_id": {
+      "type": "integer",
+      "title": "Timing Id"
+     },
+     "text_id": {
+      "type": "integer",
+      "title": "Text Id"
+     },
+     "source": {
+      "type": "string",
+      "title": "Source"
+     },
+     "source_title": {
+      "type": "string",
+      "title": "Source Title"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "word",
+       "synced",
+       "plain",
+       "none"
+      ],
+      "title": "Kind",
+      "default": "synced"
+     },
+     "drift_iqr_ms": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Drift Iqr Ms"
+     },
+     "offset_ms": {
+      "type": "integer",
+      "title": "Offset Ms",
+      "default": 0
+     },
+     "vocal_match": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Vocal Match"
+     },
+     "n_lines": {
+      "type": "integer",
+      "title": "N Lines",
+      "default": 0
+     },
+     "selected": {
+      "type": "boolean",
+      "title": "Selected",
+      "default": false
+     }
+    },
+    "type": "object",
+    "required": [
+     "timing_id",
+     "text_id",
+     "source",
+     "source_title",
+     "kind",
+     "drift_iqr_ms",
+     "offset_ms",
+     "vocal_match",
+     "n_lines",
+     "selected"
+    ],
+    "title": "LabTimingOptionOut"
+   },
+   "LabVerdictIn": {
+    "properties": {
+     "track_id": {
+      "type": "integer",
+      "title": "Track Id"
+     },
+     "verdict": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "good",
+         "keep_old",
+         "both_bad",
+         "bad"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Verdict"
+     }
+    },
+    "type": "object",
+    "required": [
+     "track_id"
+    ],
+    "title": "LabVerdictIn"
+   },
    "LangOut": {
     "properties": {
      "code": {
@@ -36521,6 +37490,28 @@
       ],
       "title": "Music End Ms"
      },
+     "bpm": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Bpm"
+     },
+     "musical_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Musical Key"
+     },
      "stream_url": {
       "type": "string",
       "title": "Stream Url"
@@ -36547,6 +37538,8 @@
      "sample_peak",
      "music_start_ms",
      "music_end_ms",
+     "bpm",
+     "musical_key",
      "stream_url"
     ],
     "title": "ListenOut",
@@ -36704,6 +37697,367 @@
      "password"
     ],
     "title": "LoginIn"
+   },
+   "LyricLabItemOut": {
+    "properties": {
+     "track_id": {
+      "type": "integer",
+      "title": "Track Id"
+     },
+     "bucket": {
+      "type": "string",
+      "title": "Bucket"
+     },
+     "bucket_title": {
+      "type": "string",
+      "title": "Bucket Title"
+     },
+     "status": {
+      "type": "string",
+      "title": "Status"
+     },
+     "applied": {
+      "type": "boolean",
+      "title": "Applied",
+      "default": false
+     },
+     "card": {
+      "$ref": "#/components/schemas/NdSongOut"
+     },
+     "before_kind": {
+      "type": "string",
+      "enum": [
+       "word",
+       "synced",
+       "plain",
+       "none"
+      ],
+      "title": "Before Kind",
+      "default": "none"
+     },
+     "before_source": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Before Source"
+     },
+     "before_source_title": {
+      "type": "string",
+      "title": "Before Source Title",
+      "default": "—"
+     },
+     "before_offset_ms": {
+      "type": "integer",
+      "title": "Before Offset Ms",
+      "default": 0
+     },
+     "before_vocal_match": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Before Vocal Match"
+     },
+     "before_drift_iqr_ms": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Before Drift Iqr Ms"
+     },
+     "before_lines": {
+      "anyOf": [
+       {
+        "items": {
+         "$ref": "#/components/schemas/LyricsLine"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Before Lines"
+     },
+     "before_plain": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Before Plain"
+     },
+     "after_kind": {
+      "type": "string",
+      "enum": [
+       "word",
+       "synced",
+       "plain",
+       "none"
+      ],
+      "title": "After Kind",
+      "default": "none"
+     },
+     "after_text_sources": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "After Text Sources",
+      "default": []
+     },
+     "after_timing_id": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "After Timing Id"
+     },
+     "after_timing_source": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "After Timing Source"
+     },
+     "after_timing_title": {
+      "type": "string",
+      "title": "After Timing Title",
+      "default": "—"
+     },
+     "after_offset_ms": {
+      "type": "integer",
+      "title": "After Offset Ms",
+      "default": 0
+     },
+     "after_vocal_match": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "After Vocal Match"
+     },
+     "after_drift_iqr_ms": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "After Drift Iqr Ms"
+     },
+     "after_lines": {
+      "anyOf": [
+       {
+        "items": {
+         "$ref": "#/components/schemas/LyricsLine"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "After Lines"
+     },
+     "after_plain": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "After Plain"
+     },
+     "stripped_ads": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Stripped Ads",
+      "default": []
+     },
+     "timings": {
+      "items": {
+       "$ref": "#/components/schemas/LabTimingOptionOut"
+      },
+      "type": "array",
+      "title": "Timings",
+      "default": []
+     },
+     "preview_ms": {
+      "type": "integer",
+      "title": "Preview Ms",
+      "default": 0
+     },
+     "summary": {
+      "type": "string",
+      "title": "Summary",
+      "default": ""
+     },
+     "verdict": {
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "good",
+         "keep_old",
+         "both_bad",
+         "bad"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Verdict"
+     },
+     "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "Updated At"
+     }
+    },
+    "type": "object",
+    "required": [
+     "track_id",
+     "bucket",
+     "bucket_title",
+     "status",
+     "applied",
+     "card",
+     "before_kind",
+     "before_source",
+     "before_source_title",
+     "before_offset_ms",
+     "before_vocal_match",
+     "before_drift_iqr_ms",
+     "before_lines",
+     "before_plain",
+     "after_kind",
+     "after_text_sources",
+     "after_timing_id",
+     "after_timing_source",
+     "after_timing_title",
+     "after_offset_ms",
+     "after_vocal_match",
+     "after_drift_iqr_ms",
+     "after_lines",
+     "after_plain",
+     "stripped_ads",
+     "timings",
+     "preview_ms",
+     "summary",
+     "verdict",
+     "updated_at"
+    ],
+    "title": "LyricLabItemOut"
+   },
+   "LyricLabOverviewOut": {
+    "properties": {
+     "auto_v2": {
+      "type": "boolean",
+      "title": "Auto V2"
+     },
+     "running": {
+      "type": "boolean",
+      "title": "Running"
+     },
+     "current_track_id": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Current Track Id"
+     },
+     "queued_count": {
+      "type": "integer",
+      "title": "Queued Count"
+     },
+     "ready_count": {
+      "type": "integer",
+      "title": "Ready Count"
+     },
+     "good_count": {
+      "type": "integer",
+      "title": "Good Count"
+     },
+     "bad_count": {
+      "type": "integer",
+      "title": "Bad Count"
+     },
+     "keep_old_count": {
+      "type": "integer",
+      "title": "Keep Old Count",
+      "default": 0
+     },
+     "both_bad_count": {
+      "type": "integer",
+      "title": "Both Bad Count",
+      "default": 0
+     },
+     "stats": {
+      "$ref": "#/components/schemas/LabStatsOut"
+     },
+     "items": {
+      "items": {
+       "$ref": "#/components/schemas/LyricLabItemOut"
+      },
+      "type": "array",
+      "title": "Items"
+     }
+    },
+    "type": "object",
+    "required": [
+     "auto_v2",
+     "running",
+     "current_track_id",
+     "queued_count",
+     "ready_count",
+     "good_count",
+     "bad_count",
+     "keep_old_count",
+     "both_bad_count",
+     "stats",
+     "items"
+    ],
+    "title": "LyricLabOverviewOut"
    },
    "LyricsBg": {
     "properties": {
@@ -36935,6 +38289,14 @@
       ],
       "title": "Source Title"
      },
+     "text_sources": {
+      "items": {
+       "$ref": "#/components/schemas/SourceOut"
+      },
+      "type": "array",
+      "title": "Text Sources",
+      "default": []
+     },
      "lines": {
       "anyOf": [
        {
@@ -36970,6 +38332,16 @@
       "title": "Pinned",
       "default": false
      },
+     "text_pinned": {
+      "type": "boolean",
+      "title": "Text Pinned",
+      "default": false
+     },
+     "auto_v2": {
+      "type": "boolean",
+      "title": "Auto V2",
+      "default": false
+     },
      "reading": {
       "anyOf": [
        {
@@ -36988,10 +38360,13 @@
      "kind",
      "source",
      "source_title",
+     "text_sources",
      "lines",
      "plain",
      "offset_ms",
      "pinned",
+     "text_pinned",
+     "auto_v2",
      "reading"
     ],
     "title": "LyricsOut"
@@ -37026,6 +38401,166 @@
     ],
     "title": "LyricsPairOut",
     "description": "A censored line of a text and what it becomes."
+   },
+   "LyricsPassportOut": {
+    "properties": {
+     "track_id": {
+      "type": "integer",
+      "title": "Track Id"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "word",
+       "synced",
+       "plain",
+       "none"
+      ],
+      "title": "Kind",
+      "default": "none"
+     },
+     "is_manual": {
+      "type": "boolean",
+      "title": "Is Manual",
+      "default": false
+     },
+     "source": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Source"
+     },
+     "source_title": {
+      "type": "string",
+      "title": "Source Title",
+      "default": "—"
+     },
+     "text_sources": {
+      "items": {
+       "$ref": "#/components/schemas/SourceOut"
+      },
+      "type": "array",
+      "title": "Text Sources",
+      "default": []
+     },
+     "checked_sources_count": {
+      "type": "integer",
+      "title": "Checked Sources Count",
+      "default": 0
+     },
+     "rejected_clusters_count": {
+      "type": "integer",
+      "title": "Rejected Clusters Count",
+      "default": 0
+     },
+     "timing_source": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timing Source"
+     },
+     "timing_source_title": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Timing Source Title"
+     },
+     "timing_layers_count": {
+      "type": "integer",
+      "title": "Timing Layers Count",
+      "default": 0
+     },
+     "vocal_match": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Vocal Match"
+     },
+     "drift_iqr_ms": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Drift Iqr Ms"
+     },
+     "offset_ms": {
+      "type": "integer",
+      "title": "Offset Ms",
+      "default": 0
+     },
+     "has_duet_bg": {
+      "type": "boolean",
+      "title": "Has Duet Bg",
+      "default": false
+     },
+     "line_count": {
+      "type": "integer",
+      "title": "Line Count",
+      "default": 0
+     },
+     "steps": {
+      "items": {
+       "$ref": "#/components/schemas/PassportStepOut"
+      },
+      "type": "array",
+      "title": "Steps",
+      "default": []
+     },
+     "events": {
+      "items": {
+       "$ref": "#/components/schemas/PassportEventOut"
+      },
+      "type": "array",
+      "title": "Events",
+      "default": []
+     }
+    },
+    "type": "object",
+    "required": [
+     "track_id",
+     "kind",
+     "is_manual",
+     "source",
+     "source_title",
+     "text_sources",
+     "checked_sources_count",
+     "rejected_clusters_count",
+     "timing_source",
+     "timing_source_title",
+     "timing_layers_count",
+     "vocal_match",
+     "drift_iqr_ms",
+     "offset_ms",
+     "has_duet_bg",
+     "line_count",
+     "steps",
+     "events"
+    ],
+    "title": "LyricsPassportOut"
    },
    "LyricsWord": {
     "properties": {
@@ -39390,6 +40925,17 @@
        }
       ],
       "title": "Hub Playlist Id"
+     },
+     "nd_album_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Nd Album Id"
      }
     },
     "type": "object",
@@ -39402,7 +40948,8 @@
      "query",
      "artist_ref",
      "playlist_id",
-     "hub_playlist_id"
+     "hub_playlist_id",
+     "nd_album_id"
     ],
     "title": "OpenOut",
     "description": "What a «HomeMusic» link turned out to be here."
@@ -39692,6 +41239,115 @@
      "why"
     ],
     "title": "Outdated"
+   },
+   "PassportDiffOut": {
+    "properties": {
+     "before": {
+      "type": "string",
+      "title": "Before"
+     },
+     "after": {
+      "type": "string",
+      "title": "After"
+     }
+    },
+    "type": "object",
+    "required": [
+     "before",
+     "after"
+    ],
+    "title": "PassportDiffOut"
+   },
+   "PassportEventOut": {
+    "properties": {
+     "id": {
+      "type": "integer",
+      "title": "Id"
+     },
+     "at": {
+      "type": "string",
+      "format": "date-time",
+      "title": "At"
+     },
+     "actor": {
+      "type": "string",
+      "title": "Actor"
+     },
+     "reason": {
+      "type": "string",
+      "title": "Reason"
+     }
+    },
+    "type": "object",
+    "required": [
+     "id",
+     "at",
+     "actor",
+     "reason"
+    ],
+    "title": "PassportEventOut"
+   },
+   "PassportStepOut": {
+    "properties": {
+     "key": {
+      "type": "string",
+      "title": "Key"
+     },
+     "title": {
+      "type": "string",
+      "title": "Title"
+     },
+     "detail": {
+      "type": "string",
+      "title": "Detail"
+     },
+     "tone": {
+      "type": "string",
+      "enum": [
+       "clean",
+       "changed",
+       "warn",
+       "muted"
+      ],
+      "title": "Tone",
+      "default": "clean"
+     },
+     "sources": {
+      "items": {
+       "$ref": "#/components/schemas/SourceOut"
+      },
+      "type": "array",
+      "title": "Sources",
+      "default": []
+     },
+     "removed_lines": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array",
+      "title": "Removed Lines",
+      "default": []
+     },
+     "diffs": {
+      "items": {
+       "$ref": "#/components/schemas/PassportDiffOut"
+      },
+      "type": "array",
+      "title": "Diffs",
+      "default": []
+     }
+    },
+    "type": "object",
+    "required": [
+     "key",
+     "title",
+     "detail",
+     "tone",
+     "sources",
+     "removed_lines",
+     "diffs"
+    ],
+    "title": "PassportStepOut"
    },
    "PeaksOut": {
     "properties": {
@@ -40856,6 +42512,19 @@
     ],
     "title": "PlaylistMembershipManyIn"
    },
+   "PlaylistMixIn": {
+    "properties": {
+     "mix_enabled": {
+      "type": "boolean",
+      "title": "Mix Enabled"
+     }
+    },
+    "type": "object",
+    "required": [
+     "mix_enabled"
+    ],
+    "title": "PlaylistMixIn"
+   },
    "PlaylistOfSongOut": {
     "properties": {
      "id": {
@@ -40926,6 +42595,11 @@
       "title": "Is Public",
       "default": true
      },
+     "mix_enabled": {
+      "type": "boolean",
+      "title": "Mix Enabled",
+      "default": false
+     },
      "saved": {
       "type": "boolean",
       "title": "Saved",
@@ -40972,6 +42646,7 @@
      "kind",
      "owners",
      "is_public",
+     "mix_enabled",
      "saved",
      "owner_id",
      "owner_name",
@@ -41049,6 +42724,11 @@
       "title": "Is Public",
       "default": true
      },
+     "mix_enabled": {
+      "type": "boolean",
+      "title": "Mix Enabled",
+      "default": false
+     },
      "saved": {
       "type": "boolean",
       "title": "Saved",
@@ -41095,6 +42775,7 @@
      "kind",
      "owners",
      "is_public",
+     "mix_enabled",
      "saved",
      "owner_id",
      "owner_name",
@@ -41196,6 +42877,11 @@
       "title": "Is Public",
       "default": true
      },
+     "mix_enabled": {
+      "type": "boolean",
+      "title": "Mix Enabled",
+      "default": false
+     },
      "saved": {
       "type": "boolean",
       "title": "Saved",
@@ -41237,6 +42923,7 @@
      "kind",
      "owners",
      "is_public",
+     "mix_enabled",
      "saved",
      "owner_id",
      "owner_name"
@@ -41331,6 +43018,11 @@
       "title": "Is Public",
       "default": true
      },
+     "mix_enabled": {
+      "type": "boolean",
+      "title": "Mix Enabled",
+      "default": false
+     },
      "saved": {
       "type": "boolean",
       "title": "Saved",
@@ -41365,6 +43057,14 @@
       "type": "array",
       "title": "Tracks",
       "default": []
+     },
+     "transitions": {
+      "additionalProperties": {
+       "$ref": "#/components/schemas/PlaylistTransitionOut"
+      },
+      "type": "object",
+      "title": "Transitions",
+      "default": {}
      }
     },
     "type": "object",
@@ -41380,12 +43080,43 @@
      "kind",
      "owners",
      "is_public",
+     "mix_enabled",
      "saved",
      "owner_id",
      "owner_name",
-     "tracks"
+     "tracks",
+     "transitions"
     ],
     "title": "PlaylistPageOut"
+   },
+   "PlaylistPeaksOut": {
+    "properties": {
+     "peaks": {
+      "items": {
+       "type": "integer"
+      },
+      "type": "array",
+      "title": "Peaks",
+      "default": []
+     },
+     "length": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Length"
+     }
+    },
+    "type": "object",
+    "required": [
+     "peaks",
+     "length"
+    ],
+    "title": "PlaylistPeaksOut"
    },
    "PlaylistPositionsIn": {
     "properties": {
@@ -41550,6 +43281,64 @@
      "track_ids"
     ],
     "title": "PlaylistSongsIn"
+   },
+   "PlaylistTransitionIn": {
+    "properties": {
+     "preset": {
+      "type": "string",
+      "enum": [
+       "auto",
+       "fade",
+       "rise",
+       "beat"
+      ],
+      "title": "Preset",
+      "default": "auto"
+     },
+     "bars": {
+      "type": "integer",
+      "enum": [
+       2,
+       4,
+       8
+      ],
+      "title": "Bars",
+      "default": 4
+     }
+    },
+    "type": "object",
+    "title": "PlaylistTransitionIn"
+   },
+   "PlaylistTransitionOut": {
+    "properties": {
+     "preset": {
+      "type": "string",
+      "enum": [
+       "auto",
+       "fade",
+       "rise",
+       "beat"
+      ],
+      "title": "Preset",
+      "default": "auto"
+     },
+     "bars": {
+      "type": "integer",
+      "enum": [
+       2,
+       4,
+       8
+      ],
+      "title": "Bars",
+      "default": 4
+     }
+    },
+    "type": "object",
+    "required": [
+     "preset",
+     "bars"
+    ],
+    "title": "PlaylistTransitionOut"
    },
    "PlaylistVisibilityIn": {
     "properties": {
@@ -43128,6 +44917,19 @@
        }
       ],
       "title": "Quota Upload Files"
+     },
+     "quota_tg_share_tracks": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "maximum": 100.0,
+        "minimum": 5.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Quota Tg Share Tracks"
      }
     },
     "type": "object",
@@ -43186,6 +44988,19 @@
        }
       ],
       "title": "Quota Upload Files"
+     },
+     "quota_tg_share_tracks": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "maximum": 100.0,
+        "minimum": 5.0
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Quota Tg Share Tracks"
      }
     },
     "type": "object",
@@ -43193,7 +45008,8 @@
      "quota_tracks",
      "quota_download_gb",
      "quota_upload_gb",
-     "quota_upload_files"
+     "quota_upload_files",
+     "quota_tg_share_tracks"
     ],
     "title": "QuotaOverridesIn"
    },
@@ -43239,6 +45055,11 @@
       "title": "Upload Files Limit",
       "default": 0
      },
+     "tg_share_tracks_limit": {
+      "type": "integer",
+      "title": "Tg Share Tracks Limit",
+      "default": 10
+     },
      "overrides": {
       "$ref": "#/components/schemas/QuotaOverridesIn-Output",
       "default": {}
@@ -43254,6 +45075,7 @@
      "upload_gb_limit",
      "upload_files_used",
      "upload_files_limit",
+     "tg_share_tracks_limit",
      "overrides"
     ],
     "title": "QuotaSummaryOut"
@@ -45352,6 +47174,17 @@
       "type": "boolean",
       "title": "On Add",
       "default": true
+     },
+     "auto_v2": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Auto V2"
      }
     },
     "type": "object",
@@ -45377,6 +47210,11 @@
       "type": "boolean",
       "title": "On Add"
      },
+     "auto_v2": {
+      "type": "boolean",
+      "title": "Auto V2",
+      "default": false
+     },
      "stats": {
       "additionalProperties": {
        "type": "integer"
@@ -45390,6 +47228,7 @@
      "sources",
      "retry_days",
      "on_add",
+     "auto_v2",
      "stats"
     ],
     "title": "SettingsOut"
@@ -47644,6 +49483,11 @@
       "title": "With Lyrics",
       "default": false
      },
+     "max_tracks": {
+      "type": "integer",
+      "title": "Max Tracks",
+      "default": 10
+     },
      "start_url": {
       "anyOf": [
        {
@@ -47663,6 +49507,7 @@
      "bot_username",
      "chat_name",
      "with_lyrics",
+     "max_tracks",
      "start_url"
     ],
     "title": "TelegramLinkOut"
@@ -47705,6 +49550,11 @@
       "type": "boolean",
       "title": "With Lyrics",
       "default": false
+     },
+     "max_tracks": {
+      "type": "integer",
+      "title": "Max Tracks",
+      "default": 10
      }
     },
     "type": "object",
@@ -47713,7 +49563,8 @@
      "ready",
      "bot_username",
      "chat_name",
-     "with_lyrics"
+     "with_lyrics",
+     "max_tracks"
     ],
     "title": "TelegramOut"
    },
@@ -47729,6 +49580,60 @@
      "with_lyrics"
     ],
     "title": "TelegramPrefsIn"
+   },
+   "TelegramSendAlbumIn": {
+    "properties": {
+     "album_ref": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 128
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Album Ref"
+     },
+     "nd_album_id": {
+      "anyOf": [
+       {
+        "type": "string",
+        "maxLength": 128
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Nd Album Id"
+     },
+     "track_ids": {
+      "items": {
+       "type": "integer"
+      },
+      "type": "array",
+      "maxItems": 100,
+      "title": "Track Ids"
+     },
+     "chat": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Chat"
+     },
+     "anonymous": {
+      "type": "boolean",
+      "title": "Anonymous",
+      "default": false
+     }
+    },
+    "type": "object",
+    "title": "TelegramSendAlbumIn"
    },
    "TelegramSendIn": {
     "properties": {
@@ -47798,7 +49703,7 @@
        "type": "integer"
       },
       "type": "array",
-      "maxItems": 5,
+      "maxItems": 100,
       "title": "Track Ids"
      },
      "chat": {
@@ -49778,6 +51683,28 @@
       ],
       "title": "Music End Ms"
      },
+     "bpm": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Bpm"
+     },
+     "musical_key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Musical Key"
+     },
      "id": {
       "type": "integer",
       "title": "Id"
@@ -49830,6 +51757,8 @@
      "sample_peak",
      "music_start_ms",
      "music_end_ms",
+     "bpm",
+     "musical_key",
      "id",
      "main",
      "name",

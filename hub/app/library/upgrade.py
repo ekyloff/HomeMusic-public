@@ -38,6 +38,7 @@ from sqlalchemy import Row, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
 
+from app import listen
 from app.catalog.models import CATALOGS
 from app.config import get_settings
 from app.covers import fetch_cover
@@ -204,6 +205,8 @@ async def take(meta: dict[str, Any], path: Path, check: Any, cand: Any, user_id:
             was = await put(s, track_id, path, user_id=user_id, **{k: found[k] for k in ("codec", "bitrate_kbps", "provider", "source_url")},
                             duration_s=info.duration_s if info else None)
             await mark_in(s, meta, state="replaced", staged_path=None, was_event_id=was.id if was is not None else None, **found)
+            await s.commit()
+            await listen.forget(f"lib:{track_id}")
             return "replaced", words
         rel = Path("upgrades") / f"{meta.get('upgrade_row') or track_id}{path.suffix.lower()}"
         dest = get_settings().staging_dir / rel
@@ -250,6 +253,9 @@ async def _settle(s: AsyncSession, meta: dict[str, Any], track_id: int, path: Pa
             path.unlink(missing_ok=True)
         words = f"та же запись (сходство по звуку {alike:.2f}): взяты данные каталога" + (", файл заменён лучшим" if better else ", файл оставлен ваш")
         await mark_in(s, meta, state="replaced", staged_path=None, note=words, was_event_id=was.id if was is not None else None, **found)
+        if better:
+            await s.flush()
+            await listen.forget(f"lib:{track_id}")
         return "replaced", words
     rel = Path("upgrades") / f"{meta.get('upgrade_row') or track_id}{path.suffix.lower()}"
     dest = get_settings().staging_dir / rel

@@ -102,6 +102,7 @@ const ImportPage = lazyNamed(() => import('./pages/Import'), 'ImportPage');
 const ImportsPage = lazyNamed(() => import('./pages/Import'), 'ImportsPage');
 const InsightsOverviewPage = lazyNamed(() => import('./pages/insights/Overview'), 'InsightsOverviewPage');
 const IntegrationsPage = lazyNamed(() => import('./pages/Integrations'), 'IntegrationsPage');
+const LyricsLabPage = lazyNamed(() => import('./pages/LyricsLab'), 'LyricsLabPage');
 const LyricsSettingsPage = lazyNamed(() => import('./pages/LyricsSettings'), 'LyricsSettingsPage');
 const MixDetailPage = lazyNamed(() => import('./pages/insights/Recs'), 'MixDetailPage');
 const OpenPage = lazyNamed(() => import('./pages/Open'), 'OpenPage');
@@ -208,6 +209,7 @@ const ROUTES: RouteDef[] = [
   ['/admin/checks', 'more', () => <ServiceChecksPage />, 'text'],
   ['/whats-new', 'more', () => <WhatsNewPage />, 'text'],
   ['/lyrics-sources', 'more', () => <LyricsSettingsPage />, 'text'],
+  ['/lyrics-lab', 'more', () => <LyricsLabPage />, 'wide'],
   ['/admin/user/:id', 'more', (p) => <AdminUserPage key={p.id} id={Number(p.id)} />, 'wide'],
   ['/admin/insights', 'more', () => <InsightsOverviewPage />, 'wide'],
   ['/admin/taste', 'more', () => <TasteMatrixPage />, 'wide'],

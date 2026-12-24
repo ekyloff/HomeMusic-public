@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackDismiss } from '../lib/backDismiss';
 import { fmtDuration } from '../lib/format';
 import { Icon, type IconName } from './Icon';
-import { cx } from './ui';
+import { Button, cx } from './ui';
 
 export interface LyricLineRect {
   top: number;
@@ -131,20 +131,29 @@ export function LyricLineFocusMenu({
   line,
   reading,
   translation,
+  rawTranslation,
   timeMs,
   entries,
+  onSaveTranslation,
   onClose,
 }: {
   rect: LyricLineRect;
   line: string;
   reading?: string;
   translation?: string;
+  rawTranslation?: string;
   timeMs?: number | null;
   entries: readonly LyricFocusEntry[];
+  onSaveTranslation?: (nextText: string) => Promise<boolean>;
   onClose: () => void;
 }) {
   const stackRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const trInputId = useId();
+  const [editingTr, setEditingTr] = useState(false);
+  const [draftTr, setDraftTr] = useState(() => rawTranslation ?? translation ?? '');
+  const [savingTr, setSavingTr] = useState(false);
   const [topPx, setTopPx] = useState<number>(() => Math.max(24, Math.min(rect.top - 12, (typeof window !== 'undefined' ? window.innerHeight : 720) * 0.34)));
 
   useBackDismiss(true, onClose);
@@ -172,17 +181,30 @@ export function LyricLineFocusMenu({
     const maxTop = Math.max(padTop, vh - padBottom - stackH);
     const clamped = Math.max(padTop, Math.min(ideal, maxTop));
     setTopPx(Math.round(clamped));
-  }, [rect.top, line, translation, reading, rows.length]);
+  }, [rect.top, line, translation, reading, rows.length, editingTr]);
 
   useEffect(() => {
+    if (editingTr) {
+      inputRef.current?.focus({ preventScroll: true });
+      inputRef.current?.select();
+      return;
+    }
     const first = menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]');
     first?.focus({ preventScroll: true });
+  }, [editingTr]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        if (editingTr) {
+          setEditingTr(false);
+        } else {
+          onClose();
+        }
         return;
       }
+      if (editingTr) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const buttons = [...(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
@@ -194,7 +216,18 @@ export function LyricLineFocusMenu({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [editingTr, onClose]);
+
+  const submitTr = async () => {
+    if (!onSaveTranslation || savingTr) return;
+    setSavingTr(true);
+    const ok = await onSaveTranslation(draftTr.trim());
+    setSavingTr(false);
+    if (ok) {
+      setEditingTr(false);
+      onClose();
+    }
+  };
 
   const timeLabel = timeMs != null && timeMs >= 0 ? fmtDuration(timeMs / 1000) : null;
 
@@ -226,7 +259,7 @@ export function LyricLineFocusMenu({
               {timeLabel}
             </div>
           )}
-          <div className="max-h-[28dvh] overflow-y-auto no-scrollbar">
+          <div className="max-h-[34dvh] overflow-y-auto no-scrollbar">
             <p className="text-[22px] font-bold leading-snug text-white sm:text-2xl">
               {line || 'Текст песни'}
             </p>
@@ -235,15 +268,47 @@ export function LyricLineFocusMenu({
                 {reading}
               </p>
             )}
-            {translation && translation !== line && (
-              <p className="mt-1.5 text-[15px] font-semibold leading-snug text-white/80">
-                {translation}
-              </p>
+            {editingTr ? (
+              <form
+                className="mt-2.5 space-y-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitTr();
+                }}
+              >
+                <label htmlFor={trInputId} className="block text-xs font-medium text-white/70">
+                  Перевод этой строки
+                </label>
+                <input
+                  ref={inputRef}
+                  id={trInputId}
+                  type="text"
+                  value={draftTr}
+                  disabled={savingTr}
+                  onChange={(e) => setDraftTr(e.target.value)}
+                  className="input w-full border-white/25 bg-black/45 text-sm text-white placeholder:text-white/40"
+                  placeholder="Введите перевод строки…"
+                />
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <Button type="submit" small variant="primary" busy={savingTr}>
+                    Сохранить
+                  </Button>
+                  <Button type="button" small variant="ghost" disabled={savingTr} onClick={() => setEditingTr(false)}>
+                    Отмена
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              translation && translation !== line && (
+                <p className="mt-1.5 text-[15px] font-semibold leading-snug text-white/80">
+                  {translation}
+                </p>
+              )
             )}
           </div>
         </div>
 
-        {rows.length > 0 && (
+        {!editingTr && (rows.length > 0 || onSaveTranslation) && (
           <div
             ref={menuRef}
             role="menu"
@@ -272,6 +337,26 @@ export function LyricLineFocusMenu({
                   <span className="min-w-0 flex-1 truncate">{item.label}</span>
                 </button>
               ),
+            )}
+            {onSaveTranslation && (
+              <>
+                {rows.length > 0 && <div role="separator" className="my-1 h-px bg-white/10" />}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setDraftTr(rawTranslation ?? translation ?? '');
+                    setEditingTr(true);
+                  }}
+                  className={cx(
+                    'flex min-h-12 w-full items-center gap-3.5 px-4 text-left text-[15px] font-medium text-fg outline-none transition-colors duration-150',
+                    'hover:bg-white/10 focus-visible:bg-white/12 active:bg-white/16',
+                  )}
+                >
+                  <Icon name="edit" size={19} className="shrink-0 text-accent" />
+                  <span className="min-w-0 flex-1 truncate">Исправить перевод строки</span>
+                </button>
+              </>
             )}
           </div>
         )}

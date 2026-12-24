@@ -7,7 +7,9 @@ import { MainStar } from '../components/MainStar';
 import { ServiceIcon } from '../components/ServiceBadge';
 import { Button, Cover, Empty, ErrorState, IconButton, Loading, PageHeader, SectionTitle, cx } from '../components/ui';
 import { fmtWhen, providerLabel } from '../lib/format';
+import { fileTaken } from '../lib/listen';
 import { useHubQuery } from '../lib/query';
+import { invalidateTrackEdited } from '../lib/queryClient';
 import { qk } from '../lib/queryKeys';
 import { Link } from '../lib/router';
 import { attempt } from '../lib/ui';
@@ -216,11 +218,15 @@ export function EntityHistoryPage({ kind, id }: { kind: HistoryEntityType; id: n
     }
   };
 
-  const act = async (key: string, fn: () => Promise<unknown>, done: string) => {
+  const act = async (key: string, fn: () => Promise<unknown>, done: string, switchedTrackFileId?: number) => {
     setBusy(key);
     const ok = await attempt(fn, done);
     setBusy(null);
     if (ok) {
+      if (switchedTrackFileId != null) {
+        invalidateTrackEdited();
+        fileTaken(switchedTrackFileId);
+      }
       setExtra([]);
       setMoreCursor(undefined);
       res.reload();
@@ -267,7 +273,7 @@ export function EntityHistoryPage({ kind, id }: { kind: HistoryEntityType; id: n
                     trackId={d.entity_id}
                     file={f}
                     busy={busy}
-                    onMain={() => void act(`main:${f.id}`, () => api.makeFileMain(d.entity_id, f.id), 'Теперь играет этот файл')}
+                    onMain={() => void act(`main:${f.id}`, () => api.makeFileMain(d.entity_id, f.id), 'Теперь играет этот файл', d.entity_id)}
                     onTrash={() => void act(`trash:${f.id}`, () => api.trashFile(d.entity_id, f.id), `Файл в корзине: вернуть можно ${d.trash_days} дн.`)}
                   />
                 ))
@@ -323,7 +329,7 @@ export function EntityHistoryPage({ kind, id }: { kind: HistoryEntityType; id: n
                       key={ev.id}
                       ev={ev}
                       busy={busy}
-                      onRestore={() => void act(`restore:${ev.id}`, () => api.restoreFile(d.entity_id, ev.id), 'Файл возвращён и играет')}
+                      onRestore={() => void act(`restore:${ev.id}`, () => api.restoreFile(d.entity_id, ev.id), 'Файл возвращён и играет', d.entity_id)}
                       onRevert={() => ev.ref_id != null && void act(`revert:${ev.ref_id}`, () => api.tidyDecide(ev.ref_id!, 'revert'), 'Правка откачена')}
                     />
                   ))}

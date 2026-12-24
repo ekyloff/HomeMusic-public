@@ -12,7 +12,17 @@ import { RouteBackground, enc, navigate } from '../lib/router';
  * know either becomes a search by its names. */
 export function OpenPage({ query }: { query: URLSearchParams }) {
   const background = useContext(RouteBackground);
-  const q = { dz: query.get('dz'), isrc: query.get('isrc'), sp: query.get('sp'), a: query.get('a'), t: query.get('t'), url: query.get('url'), pl: query.get('pl') };
+  const q = {
+    dz: query.get('dz'),
+    isrc: query.get('isrc'),
+    sp: query.get('sp'),
+    a: query.get('a'),
+    t: query.get('t'),
+    url: query.get('url'),
+    pl: query.get('pl'),
+    album: query.get('album'),
+    nd_album: query.get('nd_album'),
+  };
   const res = useHubQuery({
     queryKey: qk.system.open(query.toString()),
     queryFn: async (s) => {
@@ -27,15 +37,18 @@ export function OpenPage({ query }: { query: URLSearchParams }) {
   useEffect(() => {
     if (background || !found || song) return;
     if (found.hub_playlist_id) navigate(`/playlist/${enc(found.hub_playlist_id)}`, { replace: true });
+    else if (found.nd_album_id) navigate(`/lib/album/${enc(found.nd_album_id)}`, { replace: true });
     else if (found.artist_ref) navigate(`/artist/${enc(found.artist_ref)}`, { replace: true });
     else if (found.playlist_id) navigate(`/spotify/playlist/${enc(found.playlist_id)}`, { replace: true });
     else if (found.album_ref) navigate(`/album/${enc(found.album_ref)}`, { replace: true });
     else if (found.query) navigate(`/search?q=${enc(found.query)}`, { replace: true });
   }, [background, found, song]);
 
+  const isAlbumLink = Boolean(q.album || q.nd_album);
+
   return (
     <div>
-      <PageHeader title={q.pl ? 'Плейлист по ссылке' : q.url ? 'Открыть ссылку Spotify' : 'Трек по ссылке'} back="/home" />
+      <PageHeader title={q.pl ? 'Плейлист по ссылке' : isAlbumLink ? 'Альбом по ссылке' : q.url ? 'Открыть ссылку Spotify' : 'Трек по ссылке'} back="/home" />
       {res.error ? (
         <ErrorState text={res.error} onRetry={() => res.reload()} />
       ) : !found ? (
@@ -55,12 +68,12 @@ export function OpenPage({ query }: { query: URLSearchParams }) {
           )}
           <p className="pt-4 text-xs text-dim">Этот трек уже есть в вашей библиотеке.</p>
         </div>
-      ) : found.hub_playlist_id || found.artist_ref || found.playlist_id || found.album_ref || found.query ? (
-        <Loading text={found.hub_playlist_id ? 'Открываю плейлист…' : 'Открываю в каталоге…'} />
+      ) : found.hub_playlist_id || found.nd_album_id || found.artist_ref || found.playlist_id || found.album_ref || found.query ? (
+        <Loading text={found.hub_playlist_id ? 'Открываю плейлист…' : isAlbumLink ? 'Открываю альбом…' : 'Открываю в каталоге…'} />
       ) : (
         <Empty
-          icon={q.pl ? 'playlist' : 'link'}
-          title={q.pl ? 'Плейлист недоступен' : q.url ? 'Ссылка Spotify недоступна' : 'В ссылке нет трека'}
+          icon={q.pl ? 'playlist' : isAlbumLink ? 'disc' : 'link'}
+          title={q.pl ? 'Плейлист недоступен' : isAlbumLink ? 'Альбом недоступен' : q.url ? 'Ссылка Spotify недоступна' : 'В ссылке нет трека'}
           text={q.pl ? 'Плейлист скрыт владельцем или был удалён.' : 'Откройте её целиком — такой, какой вам её прислали.'}
         />
       )}

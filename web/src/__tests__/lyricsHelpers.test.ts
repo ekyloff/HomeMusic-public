@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extrapolatedMs, isAfterLastLine, meaningfulTranslation, type LyricsLine } from '../lib/lyrics';
+import { extrapolatedMs, isAfterLastLine, meaningfulTranslation, sourcesCountLabel, type LyricsLine } from '../lib/lyrics';
 
 const line = (t: number, end: number | null, text: string): LyricsLine => ({
   t,
@@ -30,5 +30,15 @@ describe('lyrics timing and translation helpers', () => {
     expect(meaningfulTranslation('Just be by your side!', 'just be by your side')).toBeNull();
     expect(meaningfulTranslation('Just be by your side', '   ')).toBeNull();
     expect(meaningfulTranslation('Just be by your side', 'Просто будь рядом')).toBe('Просто будь рядом');
+  });
+
+  it('pluralizes consensus source counts in natural Russian', () => {
+    expect(sourcesCountLabel(1)).toBe('1 источник');
+    expect(sourcesCountLabel(2)).toBe('2 источника');
+    expect(sourcesCountLabel(4)).toBe('4 источника');
+    expect(sourcesCountLabel(5)).toBe('5 источников');
+    expect(sourcesCountLabel(11)).toBe('11 источников');
+    expect(sourcesCountLabel(14)).toBe('14 источников');
+    expect(sourcesCountLabel(21)).toBe('21 источник');
   });
 });

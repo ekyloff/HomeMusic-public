@@ -109,6 +109,8 @@ export function heardToListenTrack(h: HeardTrack): ListenTrack {
             sample_peak: h.info.sample_peak ?? null,
             music_start_ms: h.info.music_start_ms ?? null,
             music_end_ms: h.info.music_end_ms ?? null,
+            bpm: h.info.bpm ?? null,
+            musical_key: h.info.musical_key ?? null,
           }
         : undefined,
       verified_audio_ref: h.info.audio_ref ?? null,
@@ -164,7 +166,24 @@ export function wireHeardDeviceLyrics(
     }
   }
 
-  setFallbackDeviceLyrics(readHeardLyrics, readHeardTranslation);
+  function syncFreshHeardLyrics(ref: string, songId: string | null | undefined, text: LyricsOut) {
+    if (!offlineSupported()) return;
+    void ensureInit().then(async () => {
+      const canonical = canonicalOf(ref);
+      if (!canonical) return;
+      const existing = await heardDb.run((db) => db.get('lyrics', canonical)).catch(() => undefined);
+      const record: HeardLyricsRecord = {
+        ref: canonical,
+        songId: songId ?? existing?.songId ?? null,
+        trackId: text.track_id ?? existing?.trackId ?? null,
+        text: text.kind === 'none' ? null : text,
+        translation: existing?.translation ?? null,
+      };
+      await heardDb.run((db) => db.put('lyrics', record)).catch((e) => console.debug('heard: lyrics sync skipped', e));
+    });
+  }
+
+  setFallbackDeviceLyrics(readHeardLyrics, readHeardTranslation, syncFreshHeardLyrics);
 }
 
 export async function saveHeardCover(

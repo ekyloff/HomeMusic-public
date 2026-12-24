@@ -1,4 +1,15 @@
-import type { LyricsBgTranslateStatus, LyricsOut, LyricsSettings, LyricsTranslation, LyricsTranslators, LyricsVariant } from '../lib/lyrics';
+import type {
+  LabSearchHit,
+  LabVerdict,
+  LyricLabOverview,
+  LyricsBgTranslateStatus,
+  LyricsOut,
+  LyricsPassport,
+  LyricsSettings,
+  LyricsTranslation,
+  LyricsTranslators,
+  LyricsVariant,
+} from '../lib/lyrics';
 import type {
   AdminUserDetailOut,
   Answer,
@@ -16,6 +27,7 @@ import type {
   ReportReason,
   TrackAudience,
   TrackAudienceRequest,
+  TrackPeaksOut,
   UserAccessIn,
   UserCardOut,
   UserProfileOut,
@@ -83,9 +95,45 @@ export const clientExtras = {
     request<Answer<'/api/links', 'get'>>(
       'GET', withQuery('/api/links', { nd_song_id: q.nd_song_id ?? undefined, ref: q.ref ?? undefined }), { signal }),
   /** a «HomeMusic» link opened here: the library's track, the catalog's, or the words to search by */
-  openLink: (q: { dz?: string | null; isrc?: string | null; sp?: string | null; a?: string | null; t?: string | null; url?: string | null; pl?: string | null }, signal?: AbortSignal) =>
-    request<Answer<'/api/links/open', 'get'> & { hub_playlist_id?: string | null }>(
-      'GET', withQuery('/api/links/open', { dz: q.dz ?? undefined, isrc: q.isrc ?? undefined, sp: q.sp ?? undefined, a: q.a ?? undefined, t: q.t ?? undefined, url: q.url ?? undefined, pl: q.pl ?? undefined }), { signal }),
+  openLink: (
+    q: {
+      dz?: string | null;
+      isrc?: string | null;
+      sp?: string | null;
+      a?: string | null;
+      t?: string | null;
+      url?: string | null;
+      pl?: string | null;
+      album?: string | null;
+      nd_album?: string | null;
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<Answer<'/api/links/open', 'get'> & { hub_playlist_id?: string | null; nd_album_id?: string | null }>(
+      'GET',
+      withQuery('/api/links/open', {
+        dz: q.dz ?? undefined,
+        isrc: q.isrc ?? undefined,
+        sp: q.sp ?? undefined,
+        a: q.a ?? undefined,
+        t: q.t ?? undefined,
+        url: q.url ?? undefined,
+        pl: q.pl ?? undefined,
+        album: q.album ?? undefined,
+        nd_album: q.nd_album ?? undefined,
+      }),
+      { signal },
+    ),
+  telegramSendAlbum: (body: {
+    album_ref?: string | null;
+    nd_album_id?: string | null;
+    track_ids: number[];
+    chat?: number | null;
+    anonymous?: boolean;
+  }) =>
+    request<{ ok: boolean; name: string; tracks_sent: number; light: boolean }>('POST', '/api/telegram/send-album', {
+      json: body,
+    }),
   spotifyTrack: (q: { nd_song_id?: string | null; ref?: string | null }, signal?: AbortSignal) =>
     cachedGet<{ spotify_plays?: number | null; spotify_id?: string | null }>(
       withQuery('/api/links/spotify-track', { nd_song_id: q.nd_song_id ?? undefined, ref: q.ref ?? undefined }), signal),
@@ -97,6 +145,8 @@ export const clientExtras = {
   lyricsSearch: (q: string, signal?: AbortSignal) =>
     request<Answer<'/api/lyrics/search', 'get'>>('GET', withQuery('/api/lyrics/search', { q }), { signal }),
   lyricsVariants: (track_id: number) => request<LyricsVariant[]>('GET', withQuery('/api/lyrics/variants', { track_id })),
+  lyricsPassport: (track_id: number, lang = 'ru', signal?: AbortSignal) =>
+    request<LyricsPassport>('GET', withQuery('/api/lyrics/passport', { track_id, lang }), { signal }),
   // the lyrics in another language (lib/lyrics.ts): made on the first ask, then from the Hub's database
   lyricsTranslation: (track_id: number, lang: string, skip: readonly string[] = [], force = false, variant_id?: number | null) =>
     request<LyricsTranslation>('GET', withQuery('/api/lyrics/translation', { track_id, lang, skip: skip.join(',') || undefined, force: force || undefined, variant_id: variant_id ?? undefined })),
@@ -115,9 +165,26 @@ export const clientExtras = {
   lyricsManual: (track_id: number, text: string) => request<LyricsOut>('POST', '/api/lyrics/manual', { json: { track_id, text } }),
   lyricsOffset: (track_id: number, offset_ms: number) => request<LyricsOut>('POST', '/api/lyrics/offset', { json: { track_id, offset_ms } }),
   lyricsSettings: (signal?: AbortSignal) => request<LyricsSettings>('GET', '/api/lyrics/settings', { signal }),
-  lyricsSaveSettings: (body: { sources: { id: string; on: boolean }[]; retry_days: number; on_add: boolean }) =>
+  lyricsSaveSettings: (body: { sources: { id: string; on: boolean }[]; retry_days: number; on_add: boolean; auto_v2?: boolean }) =>
     request<LyricsSettings>('PUT', '/api/lyrics/settings', { json: body }),
   lyricsScan: () => request<LyricsSettings>('POST', '/api/lyrics/scan'),
+  lyricsLab: (signal?: AbortSignal) => request<LyricLabOverview>('GET', '/api/lyrics/lab', { signal }),
+  lyricsLabSearchTracks: (q: string, signal?: AbortSignal) =>
+    request<LabSearchHit[]>('GET', withQuery('/api/lyrics/lab/search-tracks', { q }), { signal }),
+  lyricsLabRun: (body: { per_bucket?: number; reset?: boolean } = {}) =>
+    request<LyricLabOverview>('POST', '/api/lyrics/lab/run', { json: body }),
+  lyricsLabAddTrack: (track_id: number) =>
+    request<LyricLabOverview>('POST', '/api/lyrics/lab/add-track', { json: { track_id } }),
+  lyricsLabVerdict: (track_id: number, verdict: LabVerdict | null) =>
+    request<LyricLabOverview>('POST', '/api/lyrics/lab/verdict', { json: { track_id, verdict } }),
+  lyricsLabPickTiming: (track_id: number, timing_id: number) =>
+    request<LyricLabOverview>('POST', '/api/lyrics/lab/pick-timing', { json: { track_id, timing_id } }),
+  lyricsLabApply: (track_id: number) =>
+    request<LyricLabOverview>('POST', '/api/lyrics/lab/apply', { json: { track_id } }),
+  lyricsLabApplyBatch: (include_unreviewed = false) =>
+    request<LyricLabOverview>('POST', '/api/lyrics/lab/apply-batch', { json: { include_unreviewed } }),
+  lyricsLabAutoV2: (enabled: boolean) =>
+    request<LyricLabOverview>('PUT', '/api/lyrics/lab/auto-v2', { json: { enabled } }),
   imports: (signal?: AbortSignal) => request<ImportOut[]>('GET', '/api/imports', { signal }),
   importAccounts: (source: ImportSource, signal?: AbortSignal) => request<Answer<'/api/imports/accounts/{source}', 'get'>>('GET', `/api/imports/accounts/${source}`, { signal }),
   disconnectVk: (id: number) => request<OkOut>('DELETE', `/api/imports/accounts/${id}`),
@@ -174,6 +241,20 @@ export const clientExtras = {
   // Public playlists visibility & save
   playlistSetVisibility: (id: string, is_public: boolean) =>
     request<PlaylistOut>('PUT', `/api/playlists/${enc(id)}/visibility`, { json: { is_public } }),
+  playlistSetMix: (id: string, mix_enabled: boolean) =>
+    request<PlaylistOut>('PUT', `/api/playlists/${enc(id)}/mix`, { json: { mix_enabled } }),
+  playlistSetTransition: (
+    id: string,
+    trackId: number,
+    body: { preset: 'auto' | 'fade' | 'rise' | 'beat'; bars: 2 | 4 | 8 },
+  ) =>
+    request<{ preset: 'auto' | 'fade' | 'rise' | 'beat'; bars: 2 | 4 | 8 }>(
+      'PUT',
+      `/api/playlists/${enc(id)}/transitions/${trackId}`,
+      { json: body },
+    ),
+  playlistTrackPeaks: (trackId: number, signal?: AbortSignal) =>
+    request<TrackPeaksOut>('GET', `/api/playlists/peaks/${trackId}`, { signal }),
   playlistSave: (id: string) =>
     request<OkOut>('POST', `/api/playlists/${enc(id)}/save`),
   playlistUnsave: (id: string) =>

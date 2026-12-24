@@ -33,6 +33,8 @@ class ListenOut(Schema):
     sample_peak: float | None = None
     music_start_ms: int | None = None
     music_end_ms: int | None = None
+    bpm: int | None = None
+    musical_key: str | None = None
     stream_url: str  # audio with Range support, same session cookie
 
 

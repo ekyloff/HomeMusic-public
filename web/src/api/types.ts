@@ -2,6 +2,8 @@
 // Dates arrive as ISO strings ("YYYY-MM-DD" for date, ISO 8601 for datetime).
 
 import type { components, paths } from './schema.gen';
+import type { ISODateTime, QuotaSummaryOut, UserRole } from './socialTypes';
+export * from './socialTypes';
 
 export type Schemas = components['schemas'];
 
@@ -12,49 +14,11 @@ type Operation<P extends keyof paths, M extends keyof paths[P]> = paths[P][M] ex
 export type Answer<P extends keyof paths, M extends keyof paths[P]> =
   Operation<P, M> extends { 200: infer R } ? JsonOf<R> : Operation<P, M> extends { 201: infer R } ? JsonOf<R> : never;
 
-export type ISODate = string;
-export type ISODateTime = string;
-
-// --- auth ---------------------------------------------------------------------------------
-
 export type LoginIn = Schemas['LoginIn'];
 
-export type UserRole = 'admin' | 'moderator' | 'user';
+export type PermSpecOut = Schemas['PermSpecOut'];
 
-export interface PermSpecOut {
-  key: string;
-  title: string;
-  description: string;
-  default_for_moderator: boolean;
-}
-
-export interface QuotaSummaryOut {
-  tracks_used: number;
-  tracks_limit: number;
-  download_gb_used: number;
-  download_gb_limit: number;
-  upload_gb_used: number;
-  upload_gb_limit: number;
-  upload_files_used: number;
-  upload_files_limit: number;
-  overrides: {
-    quota_tracks: number | null;
-    quota_download_gb: number | null;
-    quota_upload_gb: number | null;
-    quota_upload_files: number | null;
-  };
-}
-
-export interface UserAccessIn {
-  role: UserRole;
-  permissions?: string[] | null;
-  quotas?: {
-    quota_tracks?: number | null;
-    quota_download_gb?: number | null;
-    quota_upload_gb?: number | null;
-    quota_upload_files?: number | null;
-  } | null;
-}
+export type UserAccessIn = Schemas['UserAccessIn'];
 
 export type MeOut = Schemas['MeOut'] & {
   role?: UserRole;
@@ -125,6 +89,8 @@ export interface AudioLoudnessFields {
   sample_peak?: number | null;
   music_start_ms?: number | null;
   music_end_ms?: number | null;
+  bpm?: number | null;
+  musical_key?: string | null;
 }
 
 /** The file a track plays from: where it came from (a provider; `upload`), what it is (mp3, flac, opus…), its bitrate,
@@ -368,23 +334,6 @@ export interface CensorHitOut {
 
 export type QualityOut = Schemas['QualityOut'];
 
-// --- playlists --------------------------------------------------------------------------------
-
-export interface PlaylistSocialFields {
-  is_public?: boolean;
-  saved?: boolean;
-  owner_id?: number | null;
-  owner_name?: string | null;
-}
-
-export type PlaylistOut = Schemas['PlaylistOut'] & PlaylistSocialFields;
-
-export type PlaylistOfSongOut = Schemas['PlaylistOfSongOut'] & PlaylistSocialFields;
-
-export type PlaylistOfSongsOut = Schemas['PlaylistOfSongsOut'] & PlaylistSocialFields;
-
-export type PlaylistPageOut = Schemas['PlaylistPageOut'] & PlaylistSocialFields;
-
 // --- the Navidrome library (the PWA in a browser: /api/nd) ------------------------------------
 
 /** A library song or a catalog-only favorite (/nd/liked, without nd_song_id until downloaded). */
@@ -624,7 +573,7 @@ export interface HubEventMap {
   /** the look-through's progress; `{}` when it is over */
   tidy_progress: TidyProgressOut | Record<string, never>;
   /** live GPU audio intelligence tick (`hub/app/tidy/audio_status.py`) */
-  audio_intel: { state?: string; artist?: string | null; title?: string | null; note?: string | null; updated_at?: string };
+  audio_intel: { state?: string; artist?: string | null; title?: string | null; note?: string | null; updated_at?: string; track_id?: number; lyrics_updated?: boolean };
   /** an artist's page was put together anew (`hub/app/artist_pages.py`): a page of theirs open takes it, quietly —
    * `id` the Hub's artist, `refs` their records in the catalogs */
   artist: { id: number; refs: string[] };
@@ -805,220 +754,3 @@ export type TidyProposalOut = Omit<Schemas['TidyProposalOut'], 'show'> & {
 export type TidyWaitingOut = Schemas['WaitingOut'];
 
 export type TidyAlbumEvidence = Schemas['AlbumEvidenceOut'];
-
-// --- «Резервные копии» (hub/app/api/backup.py) -----------------------------------------------------------------
-
-export type BackupOut = Schemas['BackupOut'];
-
-// --- the Hub's outside requests (admins: «Прокси и запросы», `hub/app/outbound.py`) ---------------------------
-
-export type ProxyOut = Schemas['ProxyOut'];
-
-export type ProxiesOut = Schemas['ProxiesOut'];
-
-export type OutboundSummaryRow = Schemas['OutboundSummaryRow'];
-
-export type OutboundSummaryOut = Schemas['OutboundSummaryOut'];
-
-export type OutboundRequestOut = Schemas['OutboundRequestOut'];
-
-export interface OutboundFilter {
-  service?: string;
-  outcome?: 'ok' | 'error' | 'limited';
-  proxy_id?: number;
-  connection_id?: number;
-  purpose?: string;
-  before?: number;
-}
-
-// --- the version and «Что нового» (`hub/app/version.py`) ----------------------------------------------------------
-
-export type HubReleaseOut = Schemas['HubReleaseOut'];
-
-export type AndroidLatestOut = Schemas['AndroidLatestOut'];
-export type HubVersionOut = Schemas['HubVersionOut'];
-
-export type AboutOut = Schemas['AboutOut'];
-
-/** What is behind of what the Hub is built of: the libraries and the Hub itself (`app.updates`). */
-export type UpdatesOut = Schemas['UpdatesOut'];
-
-/** «Проверка сервисов» (admins, `hub/app/checks`): is each outside service working, and answering as it used to. */
-export type CheckState = 'ok' | 'flaky' | 'changed' | 'broken' | 'off' | 'none';
-export type ServiceCheckOut = Schemas['ServiceCheckOut'];
-export type ServiceStateOut = Schemas['ServiceStateOut'];
-export type ServiceChecksOut = Schemas['ServiceChecksOut'];
-
-export type SearchArtistOut = Schemas['SearchArtistOut'];
-
-/** An artist profile hidden from the search by hand («Скрытое»). */
-export type HiddenArtistOut = Schemas['HiddenArtistOut'];
-
-/** An artist picked in «Исполнители»: one the Hub has (`id`), or a new name. */
-/** An artist picked in a form: the web always knows the name it shows. */
-export type ArtistPick = Schemas['ArtistPickIn'] & { name: string };
-
-export type AlbumArtistsOut = Schemas['AlbumArtistsOut'];
-
-export type TrackArtistsOut = Schemas['TrackArtistsOut'];
-
-/** A picture an album or a track has been met with: where (the places of one picture), how large; ★ the main one. */
-export type CoverVariantOut = Schemas['CoverVariantOut'];
-
-export type CoversOut = Schemas['CoversOut'];
-
-// --- Reports & Moderation (`hub/app/api/reports.py`) -------------------------------------------------------------
-
-export type ReportReason = 'bad_file' | 'censored' | 'wrong_lyrics' | 'wrong_meta' | 'other';
-export type ReportStatus = 'open' | 'resolved' | 'dismissed';
-
-export interface ReportOut {
-  id: number;
-  track_id: number;
-  reason: ReportReason;
-  reason_label: string;
-  comment: string | null;
-  status: ReportStatus;
-  reporter_id: number;
-  reporter_name: string;
-  created_at: ISODateTime;
-  resolved_by_name: string | null;
-  resolved_at: ISODateTime | null;
-  resolution_note: string | null;
-  track: NdSongOut | null;
-  codec: string | null;
-  bitrate_kbps: number | null;
-  source: string | null;
-}
-
-export interface PendingUploadOut {
-  track_id: number;
-  uploader_id: number | null;
-  uploader_name: string | null;
-  created_at: ISODateTime;
-  track: NdSongOut;
-  codec: string | null;
-  bitrate_kbps: number | null;
-  size_bytes: number | null;
-}
-
-// --- Social Profiles, Compatibility & Community Map (`hub/app/api/social.py`) ------------------------------------
-
-export interface SocialArtistOut {
-  id: number;
-  name: string;
-  photo_url: string | null;
-}
-
-export interface UserCardOut {
-  id: number;
-  username: string;
-  role: UserRole;
-  is_admin: boolean;
-  avatar_url: string | null;
-  bio: string | null;
-  online: boolean;
-  last_seen_at: ISODateTime | null;
-  last_seen_label: string;
-  public_playlists_count: number;
-  liked_count: number;
-  plays_count: number;
-  match_pct: number | null;
-  top_genres: string[];
-}
-
-export interface UserStatsSummaryOut {
-  plays_count: number;
-  hours_listened: number;
-  liked_count: number;
-  top_artists: SocialArtistOut[];
-  top_genres: string[];
-}
-
-export interface CompatibilityOut {
-  score_pct: number | null;
-  verdict: string;
-  artist_pct: number;
-  vibe_pct: number;
-  track_pct: number;
-  my_tracks_count: number;
-  their_tracks_count: number;
-  shared_tracks_count: number;
-  shared_artists: SocialArtistOut[];
-  my_only_artists?: SocialArtistOut[];
-  their_only_artists?: SocialArtistOut[];
-  my_only_genres?: string[];
-  shared_genres?: string[];
-  their_only_genres?: string[];
-  shared_tracks: NdSongOut[];
-  discover_tracks: NdSongOut[];
-}
-
-export interface ProfilePrivacyOut {
-  show_stats: boolean;
-  show_playlists: boolean;
-  show_online: boolean;
-}
-
-export interface UserProfileOut {
-  id: number;
-  username: string;
-  role: UserRole;
-  is_admin: boolean;
-  is_me: boolean;
-  avatar_url: string | null;
-  banner_url: string | null;
-  bio: string | null;
-  online: boolean;
-  last_seen_at: ISODateTime | null;
-  last_seen_label: string;
-  created_at: ISODateTime;
-  show_stats: boolean;
-  show_playlists: boolean;
-  privacy: ProfilePrivacyOut | null;
-  quotas: QuotaSummaryOut | null;
-  stats: UserStatsSummaryOut | null;
-  playlists: PlaylistOut[];
-  compatibility: CompatibilityOut | null;
-}
-
-export interface ProfileUpdateIn {
-  bio?: string | null;
-  show_stats?: boolean;
-  show_playlists?: boolean;
-  show_online?: boolean;
-}
-
-export interface MapNodeOut {
-  id: number;
-  username: string;
-  role: UserRole;
-  avatar_url: string | null;
-  online: boolean;
-  x: number;
-  y: number;
-  has_taste: boolean;
-  match_with_me: number | null;
-  top_genres: string[];
-  top_artists: string[];
-}
-
-export interface MapEdgeOut {
-  source: number;
-  target: number;
-  match_pct: number;
-  shared_artists: string[];
-}
-
-export interface MapAnchorOut {
-  label: string;
-  x: number;
-  y: number;
-}
-
-export interface CommunityMapOut {
-  me_id: number;
-  nodes: MapNodeOut[];
-  edges: MapEdgeOut[];
-  anchors: MapAnchorOut[];
-}

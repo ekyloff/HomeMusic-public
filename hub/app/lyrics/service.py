@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,12 +33,12 @@ from app.library import catalog_tracks
 from app.library.files import main_of
 from app.library.tracks import dz_id
 from app.library.versions import label_of
-from app.lyrics import archive, parse, providers, similarity
+from app.lyrics import archive, clean, judge, parse, providers, similarity, uncensor
 from app.lyrics.providers import ORDER, TITLES, Found, Query
 from app.matching.search_keys import normalize_lyrics_search
 from app.models.base import utcnow
 from app.models.library import Track, TrackAudioAnalysis, TrackCatalogRef, TrackFile, TrackLink
-from app.models.lyrics import Lyrics, LyricsReadStatus, LyricsSourceRead, LyricsVariant
+from app.models.lyrics import Lyrics, LyricsReadStatus, LyricsSourceRead, LyricsVariant, LyricTiming
 from app.models.system import AppSetting, Job
 from app.tidy.recheck import request as check_recordings
 
@@ -72,8 +72,12 @@ def _clean(value: dict[str, Any] | None) -> dict[str, Any]:
             sources.append({"id": sid, "on": bool(s.get("on", True))})
     sources += [{"id": sid, "on": True} for sid in ORDER if sid not in seen]  # a source added by an update
     retry = v.get("retry_days", DEFAULT_RETRY_DAYS)
-    return {"sources": sources, "retry_days": retry if retry in (0, 7, 30) else DEFAULT_RETRY_DAYS,
-            "on_add": bool(v.get("on_add", True))}
+    return {
+        "sources": sources,
+        "retry_days": retry if retry in (0, 7, 30) else DEFAULT_RETRY_DAYS,
+        "on_add": bool(v.get("on_add", True)),
+        "auto_v2": bool(v.get("auto_v2", False)),
+    }
 
 
 async def get_settings_row(s: AsyncSession) -> dict[str, Any]:
@@ -82,13 +86,15 @@ async def get_settings_row(s: AsyncSession) -> dict[str, Any]:
 
 
 async def save_settings(s: AsyncSession, value: dict[str, Any]) -> dict[str, Any]:
-    clean = _clean(value)
     row = await s.get(AppSetting, SETTINGS_KEY)
+    prev = row.value_json if (row is not None and isinstance(row.value_json, dict)) else {}
+    merged = {**prev, **{k: v for k, v in value.items() if v is not None}}
+    clean_val = _clean(merged)
     if row is None:
-        s.add(AppSetting(key=SETTINGS_KEY, value_json=clean))
+        s.add(AppSetting(key=SETTINGS_KEY, value_json=clean_val))
     else:
-        row.value_json = clean
-    return clean
+        row.value_json = clean_val
+    return clean_val
 
 
 def enabled(settings: dict[str, Any]) -> list[str]:
@@ -203,7 +209,108 @@ AT_BEST = {
 }  # the best kind of text a source ever has, where that is not «timed by the word»
 
 
+async def _probe_multi_v2(
+    s: AsyncSession,
+    track: Track,
+    sources: list[str],
+    *,
+    refresh: bool = False,
+) -> bool:
+    """Walk enabled sources in priority order until at least 3 real texts (including >= 1 uncensored) are collected."""
+    q = await query_of(s, track)
+    instrumental = False
+    found_variants: list[LyricsVariant] = []
+    has_uncensored = False
+    asked: set[str] = set()
+
+    for src in sources:
+        if len(found_variants) >= 3 and has_uncensored:
+            break
+        asked.add(src)
+        rd = await read_source(s, track, q, src, refresh=refresh)
+        if rd.variant is None:
+            instrumental |= rd.status == "instrumental"
+            continue
+        found_variants.append(rd.variant)
+        v_lines = (
+            [str(x.get("text") or "") for x in rd.variant.lines_json if isinstance(x, dict)]
+            if isinstance(rd.variant.lines_json, list) and rd.variant.lines_json
+            else (rd.variant.plain or "").splitlines()
+        )
+        if v_lines and not uncensor.has_censor_masks(v_lines):
+            has_uncensored = True
+
+    # If all collected timed sources carried `****` censor masks, explicitly probe an uncensored text source
+    if found_variants and not has_uncensored:
+        for clean_src in ("genius", "fkcensor", "lrclib", "ovh"):
+            if clean_src in sources and clean_src not in asked:
+                rd = await read_source(s, track, q, clean_src, refresh=refresh)
+                if rd.variant is not None:
+                    v_lines = (
+                        [str(x.get("text") or "") for x in rd.variant.lines_json if isinstance(x, dict)]
+                        if isinstance(rd.variant.lines_json, list) and rd.variant.lines_json
+                        else (rd.variant.plain or "").splitlines()
+                    )
+                    if v_lines and not uncensor.has_censor_masks(v_lines):
+                        break
+    return instrumental and not found_variants
+
+
 INSTRUMENTAL = "instrumental"  # `Lyrics.source` of a track a source called an instrumental
+
+
+async def _upgrade_existing_row_v2(
+    s: AsyncSession,
+    track: Track,
+    row: Lyrics,
+    settings: dict[str, Any],
+    *,
+    allow_network: bool = True,
+) -> Lyrics:
+    """Upgrade a legacy unpinned `v1` lyrics row (`row.text_id is None`) through the `v2` clean/uncensor/Vocal Judge
+    conveyor. Probes external sources only when the stored text still carries censor masks, mismatches vocals, or
+    lacks timings altogether."""
+    prev_kind = row.kind
+    prev_source = row.source
+    prev_offset = row.offset_ms
+    main_file = await main_of(s, track.id)
+    file_uid = main_file.uid if main_file else None
+    sel = await judge.judge_track(s, track.id, file_uid=file_uid)
+
+    needs_probe = allow_network and (
+        sel.text is None
+        or sel.text.has_censor_masks
+        or sel.kind == "plain"
+        or (sel.vocal_match is not None and sel.vocal_match < 0.45)
+    )
+    if needs_probe:
+        await _probe_multi_v2(s, track, enabled(settings), refresh=False)
+        sel = await judge.judge_track(s, track.id, file_uid=file_uid)
+
+    if sel.kind == "none":
+        return row
+
+    keep_manual_offset = (
+        prev_offset != 0
+        and sel.offset_ms == 0
+        and (sel.timing is None or sel.timing.anchored_lines == 0)
+        and prev_source == sel.source
+    )
+    variant = await judge.apply_selection_to_row(s, row, sel)
+    if keep_manual_offset:
+        row.offset_ms = prev_offset
+    await s.flush()
+    await similarity.sync_signatures(s, {track.id})
+    if variant is not None and (prev_kind != row.kind or prev_source != row.source):
+        audit.record(
+            s, "track", track.id, category="lyrics", kind="lyrics.updated",
+            diff={"lyrics_kind": [prev_kind, row.kind]},
+            meta={"source": row.source, "kind": row.kind, "auto_v2": True},
+            reason=sel.reason,
+            actor_kind="system", actor_label="Vocal Judge v2",
+            ref_type="lyrics_variant", ref_id=variant.id,
+        )
+    return row
 
 
 async def ensure(s: AsyncSession, track: Track, *, force: bool = False) -> Lyrics:
@@ -211,28 +318,70 @@ async def ensure(s: AsyncSession, track: Track, *, force: bool = False) -> Lyric
 
     row = await s.get(Lyrics, track.id)
     settings = await get_settings_row(s)
+    auto_v2 = bool(settings.get("auto_v2", False))
     if row is not None and not force:
+        if auto_v2 and row.text_id is None and not row.pinned and row.kind != "none":
+            return await _upgrade_existing_row_v2(s, track, row, settings, allow_network=True)
         retry = settings["retry_days"]
         stale = row.kind == "none" and not row.pinned and retry and utcnow() - row.fetched_at > timedelta(days=retry)
         if not stale:
             return row
-    variant, instrumental = await find(s, track, enabled(settings), refresh=force)
+    active_sources = enabled(settings)
+    if force:
+        await ensure_row(s, track.id)
+        forced_row = await s.get_one(Lyrics, track.id, with_for_update=True, populate_existing=True)
+        forced_row.pinned = False
+        forced_row.text_pinned = False
+        forced_row.offset_ms = 0
+        forced_row.variant_id = None
+        forced_row.timing_id = None
+        await s.flush()
+        await s.execute(delete(LyricTiming).where(LyricTiming.track_id == track.id, LyricTiming.source == "mms_fa"))
+        await s.execute(delete(LyricsVariant).where(LyricsVariant.track_id == track.id, LyricsVariant.source == "aligned"))
+        await s.execute(
+            update(TrackAudioAnalysis)
+            .where(TrackAudioAnalysis.track_id == track.id)
+            .values(aligner_ver=0)
+        )
+        await s.flush()
+    if auto_v2:
+        instrumental = await _probe_multi_v2(s, track, active_sources, refresh=force)
+        variant = None
+        sel_reason: str | None = None
+    else:
+        variant, instrumental = await find(s, track, active_sources, refresh=force)
+        sel_reason = None
     await ensure_row(s, track.id)
     row = await s.get_one(Lyrics, track.id, with_for_update=True, populate_existing=True)
     if not force and (row.pinned or row.kind != "none"):
         return row
     was_kind = row.kind
-    archive.activate(row, variant, empty_source=INSTRUMENTAL if instrumental else None)
     if force:
         row.pinned = False
+        row.text_pinned = False
+    if auto_v2:
+        main_file = await main_of(s, track.id)
+        sel = await judge.judge_track(s, track.id, file_uid=main_file.uid if main_file else None)
+        sel_reason = sel.reason
+        if sel.kind == "none" and instrumental:
+            archive.activate(row, None, empty_source=INSTRUMENTAL)
+            row.text_id = None
+            row.timing_id = None
+        else:
+            variant = await judge.apply_selection_to_row(s, row, sel)
+    else:
+        archive.activate(row, variant, empty_source=INSTRUMENTAL if instrumental else None)
+        if variant is not None:
+            await judge.sync_track_layers(s, track.id)
     await s.flush()
     await similarity.sync_signatures(s, {track.id})
     if variant is not None and (was_kind != variant.kind or force):
         audit.record(
             s, "track", track.id, category="lyrics", kind="lyrics.updated",
             diff={"lyrics_kind": [was_kind, variant.kind]},
-            meta={"source": variant.source, "kind": variant.kind},
-            actor_kind="system", actor_label=variant.source,
+            meta={"source": variant.source, "kind": variant.kind, "auto_v2": auto_v2},
+            reason=sel_reason if force and sel_reason else None,
+            actor_kind="system", actor_label="Vocal Judge v2" if auto_v2 else variant.source,
             ref_type="lyrics_variant", ref_id=variant.id,
         )
     await _retag(s, track.id)
@@ -260,7 +409,7 @@ async def candidates(s: AsyncSession, track: Track) -> list[Found]:
     for source in sources:
         key = await source_key(s, track, q, source)
         saved = cache.get(source)
-        if fresh(saved, key):
+        if saved is not None and fresh(saved, key):
             if saved.variant_id and (variant := await s.get(LyricsVariant, saved.variant_id)):
                 variants.append(variant)
         else:
@@ -333,8 +482,17 @@ async def record_source(s: AsyncSession, track_id: int, source: str, key: str, s
                         started: datetime, saved: LyricsSourceRead | None) -> LyricsVariant | None:
     variant = None
     if found is not None:
-        variant = await archive.keep(s, track_id, source, found.kind, found.lines, None if found.lines else found.plain,
-                                     taken_at=started)
+        cleaned = clean.clean_lyrics_payload(found.lines, found.plain)
+        c_lines = cleaned.lines_json
+        c_plain = None if c_lines else cleaned.plain
+        c_kind = parse.kind_of(c_lines, c_plain)
+        if c_kind != "none":
+            details = {"stripped_ads": cleaned.stripped_ads} if cleaned.stripped_ads else None
+            variant = await archive.keep(
+                s, track_id, source, c_kind, c_lines, c_plain, details=details, taken_at=started
+            )
+        else:
+            status = "none"
     elif status in ("error", "timeout") and saved and saved.query_key == key and saved.variant_id:
         variant = await s.get(LyricsVariant, saved.variant_id)
     stmt = insert(LyricsSourceRead).values(track_id=track_id, source=source, query_key=key,
@@ -350,7 +508,7 @@ async def record_source(s: AsyncSession, track_id: int, source: str, key: str, s
 async def read_source(s: AsyncSession, track: Track, q: Query, source: str, *, refresh: bool = False) -> SourceResult:
     key = await source_key(s, track, q, source)
     saved = await s.get(LyricsSourceRead, (track.id, source))
-    if not refresh and fresh(saved, key):
+    if not refresh and saved is not None and fresh(saved, key):
         return SourceResult(saved.status, await s.get(LyricsVariant, saved.variant_id) if saved.variant_id else None,
                             cached=True)
     started = utcnow()
@@ -384,6 +542,12 @@ async def choose(s: AsyncSession, track: Track, source: str | None, *, variant_i
         row.offset_ms = 0
     archive.activate(row, variant)
     row.pinned = True
+    row.text_pinned = bool(variant is not None and variant.source == archive.MANUAL_SOURCE)
+    if variant is None:
+        row.text_id = None
+        row.timing_id = None
+    else:
+        await judge.sync_track_layers(s, track.id)
     await s.flush()
     await similarity.sync_signatures(s, {track.id})
     if changed:
@@ -405,17 +569,16 @@ async def choose(s: AsyncSession, track: Track, source: str | None, *, variant_i
 
 async def save_manual(s: AsyncSession, track: Track, raw_text: str, *, user_id: int | None = None) -> Lyrics:
     """Save user-supplied lyrics (plain text or LRC) and queue background GPU alignment & translation."""
-    clean = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not clean:
+    raw_norm = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw_norm:
         raise ValueError("Текст не может быть пустым")
-    lines = parse.parse_lrc(clean) if parse.has_timestamps(clean) else []
-    if lines:
-        kind = parse.kind_of(lines, None)
-        plain = parse.plain_of(lines, None)
-    else:
-        lines = None
-        kind = "plain"
-        plain = clean
+    parsed_lines = parse.parse_lrc(raw_norm) if parse.has_timestamps(raw_norm) else None
+    cleaned = clean.clean_lyrics_payload(parsed_lines or None, None if parsed_lines else raw_norm)
+    lines = cleaned.lines_json
+    plain = None if lines else (cleaned.plain or raw_norm)
+    kind = parse.kind_of(lines, plain)
+    if kind == "none":
+        raise ValueError("Текст не может быть пустым")
     details = {"user_id": user_id} if user_id is not None else None
     variant = await archive.keep(s, track.id, archive.MANUAL_SOURCE, kind, lines, plain, details=details)
     await ensure_row(s, track.id)
@@ -428,6 +591,11 @@ async def save_manual(s: AsyncSession, track: Track, raw_text: str, *, user_id: 
     row.offset_ms = 0
     archive.activate(row, variant)
     row.pinned = True
+    row.text_pinned = True
+    texts, timings, _ = await judge.sync_track_layers(s, track.id)
+    manual_lt = next((t for t in texts if t.is_manual), None)
+    row.text_id = manual_lt.id if manual_lt else None
+    row.timing_id = next((tm.id for tm in timings if manual_lt and tm.text_id == manual_lt.id), None)
     await s.flush()
     await similarity.sync_signatures(s, {track.id})
     if changed or was_source != archive.MANUAL_SOURCE:
@@ -506,10 +674,12 @@ async def enqueue_scan_once(s: AsyncSession, *, delay_s: float = 0, forced: bool
 
 @handler("lyrics_scan")
 async def handle_scan(job: Job) -> None:
-    """Find the lyrics of a batch of tracks that have no row yet; queue itself again while there are more."""
+    """Find the lyrics of a batch of tracks that have no row yet (and, when `auto_v2` is active, migrate legacy
+    unpinned `v1` rows into clean/uncensored `v2` layers); queue itself again while there are more."""
     forced = bool((job.payload_json or {}).get("forced"))
     async with session_scope() as s:
-        if not forced and not (await get_settings_row(s))["on_add"]:
+        settings = await get_settings_row(s)
+        if not forced and not settings["on_add"]:
             return
         # one scan at a time: a second one (queued while the first read its batch) would read the same tracks beside
         # it and hold one more worker. It waits its turn: what came while the first was reading is its to read
@@ -518,18 +688,51 @@ async def handle_scan(job: Job) -> None:
         ids = list((await s.execute(
             select(Track.id).outerjoin(Lyrics, Lyrics.track_id == Track.id).where(Lyrics.track_id.is_(None))
             .order_by(Track.id.desc()).limit(SCAN_BATCH))).scalars())
-    for track_id in ids:
-        try:
+        auto_v2 = bool(settings.get("auto_v2", False))
+        v2_upgrade_ids: list[int] = []
+        if not ids and auto_v2:
+            v2_upgrade_ids = list((await s.execute(
+                select(Lyrics.track_id)
+                .where(Lyrics.text_id.is_(None), Lyrics.pinned.is_(False), Lyrics.kind != "none")
+                .order_by((Lyrics.kind == "plain").desc(), Lyrics.track_id.desc())
+                .limit(SCAN_BATCH * 2)
+            )).scalars())
+    if ids:
+        for track_id in ids:
+            try:
+                async with session_scope() as s:
+                    track = await s.get(Track, track_id)
+                    if track is not None:
+                        await ensure(s, track)
+            except (*EXTERNAL_ERRORS, SQLAlchemyError, ValueError) as e:
+                log.warning("lyrics: track %s failed: %r", track_id, e)
+            await asyncio.sleep(SCAN_PAUSE_S)
+        if len(ids) == SCAN_BATCH:
             async with session_scope() as s:
-                track = await s.get(Track, track_id)
-                if track is not None:
-                    await ensure(s, track)
-        except (*EXTERNAL_ERRORS, SQLAlchemyError, ValueError) as e:
-            log.warning("lyrics: track %s failed: %r", track_id, e)
-        await asyncio.sleep(SCAN_PAUSE_S)
-    if len(ids) == SCAN_BATCH:
-        async with session_scope() as s:
-            await enqueue_scan_once(s, forced=forced)
+                await enqueue_scan_once(s, forced=forced)
+        return
+
+    if v2_upgrade_ids:
+        for track_id in v2_upgrade_ids:
+            probed_net = False
+            try:
+                async with session_scope() as s:
+                    cur_settings = await get_settings_row(s)
+                    if not cur_settings.get("auto_v2"):
+                        return
+                    track = await s.get(Track, track_id)
+                    row = await s.get(Lyrics, track_id)
+                    if track is not None and row is not None and row.text_id is None and not row.pinned and row.kind != "none":
+                        was_masked = "*" in (row.plain or "") or "*" in str(row.lines_json or "")
+                        probed_net = was_masked or row.kind == "plain"
+                        await _upgrade_existing_row_v2(s, track, row, cur_settings, allow_network=True)
+            except (*EXTERNAL_ERRORS, SQLAlchemyError, ValueError) as e:
+                log.warning("lyrics v2 upgrade: track %s failed: %r", track_id, e)
+            if probed_net:
+                await asyncio.sleep(SCAN_PAUSE_S)
+        if len(v2_upgrade_ids) == SCAN_BATCH * 2:
+            async with session_scope() as s:
+                await enqueue_scan_once(s, delay_s=1.0, forced=forced)
 
 
 async def variants(s: AsyncSession, track_id: int) -> list[LyricsVariant]:

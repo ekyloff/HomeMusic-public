@@ -38,6 +38,7 @@ from .vocal_align import (
     align_lyrics,
     detect_censor_hits,
     detect_trimmed_slice,
+    estimate_mms_window_ms,
     whisper_match_ratio,
 )
 from .vocal_models import (
@@ -498,8 +499,25 @@ class VocalEngine:
                         expected_duration_ms=expected_duration_ms,
                     )
                     active_lines = lyrics_lines[trim.start_idx : trim.end_idx] if trim.trimmed else lyrics_lines
+                    cand_starts = (
+                        line_starts_ms[trim.start_idx : trim.end_idx]
+                        if (line_starts_ms is not None and trim.trimmed)
+                        else line_starts_ms
+                    )
                     if active_lines and whisper_match_ratio(active_lines, words) >= 0.35:
-                        forced_spans = force_align_mms(vocal_16k, active_lines, mms_bundle, device)
+                        voc_total_ms = round(len(vocal_16k) * 1000.0 / WHISPER_SR)
+                        crop_start_ms, crop_end_ms = estimate_mms_window_ms(
+                            active_lines,
+                            words,
+                            existing_line_starts_ms=cand_starts,
+                            total_ms=voc_total_ms,
+                        )
+                        s0 = max(0, min(len(vocal_16k), int(crop_start_ms * WHISPER_SR / 1000)))
+                        s1 = max(s0, min(len(vocal_16k), int(crop_end_ms * WHISPER_SR / 1000)))
+                        raw_spans = force_align_mms(vocal_16k[s0:s1], active_lines, mms_bundle, device)
+                        if raw_spans is not None:
+                            shift_ms = round(s0 * 1000.0 / WHISPER_SR)
+                            forced_spans = [(st + shift_ms, en + shift_ms) for st, en in raw_spans]
                 # Calibrate CTranslate2's cached allocator footprint once after its first real run.
                 if device == "cuda" and not self._ct2_calibrated and self._baseline_other_mb is not None:
                     st_now = gpu_status()

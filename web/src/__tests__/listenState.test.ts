@@ -18,7 +18,7 @@ describe('listenState playbackRef and sourceOf', () => {
     expect(playbackRef({ ...baseTrack, ref: 'file:abc', library_track_id: 55 })).toBe('file:abc');
   });
 
-  it('builds clean network stream URLs without legacy heard/wave SW query flags', () => {
+  it('builds clean network stream URLs and stamps file revision v when track carries a file uid or replacement token', () => {
     const src = sourceOf({ ...baseTrack, library_track_id: 77, verified_audio_ref: 'yt:abc' }, 'liked');
     expect(src.ref).toBe('lib:77');
     expect(src.localFile).toBeNull();
@@ -27,6 +27,13 @@ describe('listenState playbackRef and sourceOf', () => {
     expect(src.network).not.toContain('heard=1');
     expect(src.network).not.toContain('wave=');
     expect(src.url).toBe(src.network);
+
+    const withFile = sourceOf({
+      ...baseTrack,
+      library_track_id: 88,
+      file: { uid: 'file-uid-88', source: 'ym', codec: 'mp3', bitrate_kbps: 320, sounds_like_kbps: null, loudness_lufs: null, sample_peak: null, music_start_ms: null, music_end_ms: null, bpm: null, musical_key: null },
+    }, 'liked');
+    expect(withFile.network).toContain('v=file-uid-88');
   });
 });
 
@@ -36,7 +43,7 @@ describe('markTrackAvailability and queue stepping helpers', () => {
       ...baseTrack,
       ref: 'dz:1',
       title: 'Советская',
-      file: { uid: 'u1', source: 'ym', codec: 'mp3', bitrate_kbps: 320, sounds_like_kbps: null, loudness_lufs: null, sample_peak: null, music_start_ms: null, music_end_ms: null },
+      file: { uid: 'u1', source: 'ym', codec: 'mp3', bitrate_kbps: 320, sounds_like_kbps: null, loudness_lufs: null, sample_peak: null, music_start_ms: null, music_end_ms: null, bpm: null, musical_key: null },
     };
     const b: ListenTrack = { ...baseTrack, ref: 'dz:2', library_track_id: 22, title: 'Синяя вечность' };
     const c: ListenTrack = { ...baseTrack, ref: 'dz:3', title: 'Листья' };

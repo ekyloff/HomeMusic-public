@@ -1,4 +1,4 @@
-import { loudnessFallbackMultiplier, resumeAudioGraph } from './audioGraph';
+import { loudnessFallbackMultiplier, resumeAudioGraph, suspendAudioGraphSoon } from './audioGraph';
 import { imageUrl } from './img';
 import { getListenState, rt, setState } from './listenState';
 import type { ListenTrack } from './listenTrack';
@@ -81,6 +81,10 @@ export function hardPause(a: HTMLAudioElement) {
   a.pause();
   fadeGain = 1;
   applyVolume();
+  suspendAudioGraphSoon(() => {
+    const cur = rt.audio;
+    return Boolean(cur && !cur.paused) || getListenState().phase === 'playing';
+  });
 }
 
 // The native pause event arrives after the fade, when the UI is already paused.

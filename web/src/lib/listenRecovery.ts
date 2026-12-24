@@ -14,7 +14,9 @@ import { playAudio } from './listenMedia';
 import {
   aacFallback,
   because,
+  clearAudio,
   dropLocalAudio,
+  freshNetworkRetry,
   getListenState,
   onDevice,
   openLocalAudio,
@@ -217,6 +219,9 @@ async function rescueMidStreamStall(
     retriedMidStream.add(playbackId);
     trimSet(retriedMidStream);
     rt.pendingSeek = resumeSec;
+    setState({ phase: 'resolving' });
+    clearAudio(a);
+    setState({ phase: 'loading' });
     a.src = sourceOf(expectedTrack, cur.context).network;
     rt.srcSetAt = performance.now();
     playAudio(a);
@@ -250,6 +255,7 @@ export function checkPlaybackCommitProgress() {
 /** Finalize cache decision right before `reportEnd` clears `played`: commit on finish/`>= 70%`, or arm 5-min skip grace. */
 export function finalizeTrackCache(ended = false, failed = false) {
   clearRecoveryTimers();
+  if (rt.transition?.cause === 'file-taken') return;
   const p = getPlayed();
   const s = getListenState();
   if (!p?.started || failed || !s.track || s.track.ref !== p.ref) return;
@@ -293,9 +299,12 @@ if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
     const s = getListenState();
     const a = rt.audio;
-    if (!a || !s.track || s.local || s.phase !== 'loading') return;
+    if (!a || !s.track || s.local || s.phase !== 'loading' || rt.resolving?.pending) return;
     if (a.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) return;
     rt.pendingSeek = a.currentTime || s.position;
+    setState({ phase: 'resolving' });
+    clearAudio(a);
+    setState({ phase: 'loading' });
     a.src = sourceOf(s.track, s.context).network;
     rt.srcSetAt = performance.now();
     playAudio(a);
@@ -340,6 +349,59 @@ export function endedEarly(a: HTMLAudioElement): boolean {
   return true;
 }
 
+function finishMediaFailure(
+  a: HTMLAudioElement,
+  track: ListenTrack | null,
+  onPlaybackFailed: (message: string) => void,
+) {
+  const s = getListenState();
+  const fallback = aacFallback(a);
+  if (fallback) {
+    const paused = s.phase === 'paused';
+    if (getPlayed()?.started) {
+      suspendClock();
+      rt.pendingSeek = a.currentTime || rt.pendingSeek || s.position;
+    }
+    if (!paused) setState({ phase: 'loading' });
+    a.src = fallback;
+    if (paused) a.load();
+    else playAudio(a);
+    return;
+  }
+  const freshRetry = freshNetworkRetry(a, track);
+  if (freshRetry) {
+    const paused = s.phase === 'paused';
+    if (getPlayed()?.started) {
+      suspendClock();
+      rt.pendingSeek = a.currentTime || rt.pendingSeek || s.position;
+    }
+    if (!paused) setState({ phase: 'resolving' });
+    clearAudio(a);
+    if (!paused) setState({ phase: 'loading' });
+    a.src = freshRetry;
+    rt.srcSetAt = performance.now();
+    if (paused) a.load();
+    else playAudio(a);
+    return;
+  }
+  if (rt.resolving?.retryMedia) {
+    rt.resolving.retryMedia = false;
+    const paused = s.phase === 'paused';
+    if (!paused) setState({ phase: 'loading' });
+    retryStreamSource(a);
+    if (!paused) playAudio(a);
+    return;
+  }
+  finalizeTrackCache(false, true);
+  rt.reportEnd(false, true);
+  if (!a.src.startsWith('blob:') && !hubReachable() && waveHooks?.onStreamUnreachable()) {
+    if (getListenState().track !== track) return;
+    because('stream-offline');
+    if (rt.advance(true, false)) return;
+  }
+  onPlaybackFailed(s.error ?? 'Не удалось воспроизвести');
+}
+
 export function handleMediaFailed(
   a: HTMLAudioElement,
   onPlaybackFailed: (message: string) => void,
@@ -367,40 +429,16 @@ export function handleMediaFailed(
     const localSrc = sourceOf(track, s.context);
     if (localSrc.localFile) {
       const localFile = localSrc.localFile;
-      void openLocalAudio(localFile).then((localUrl) => {
-        if (!localUrl || a !== rt.audio || getListenState().track !== track) return;
-        activateRescuedLocal(a, track, localFile, localUrl, a.currentTime || s.position);
-      });
+      const resumeAt = a.currentTime || s.position;
+      void openLocalAudio(localFile)
+        .catch(() => null)
+        .then((localUrl) => {
+          if (a !== rt.audio || getListenState().track !== track) return;
+          if (localUrl) activateRescuedLocal(a, track, localFile, localUrl, resumeAt);
+          else finishMediaFailure(a, track, onPlaybackFailed);
+        });
       return;
     }
   }
-  const fallback = aacFallback(a);
-  if (fallback) {
-    const paused = s.phase === 'paused';
-    if (getPlayed()?.started) {
-      suspendClock();
-      rt.pendingSeek = a.currentTime || rt.pendingSeek || s.position;
-    }
-    if (!paused) setState({ phase: 'loading' });
-    a.src = fallback;
-    if (paused) a.load();
-    else playAudio(a);
-    return;
-  }
-  if (rt.resolving?.retryMedia) {
-    rt.resolving.retryMedia = false;
-    const paused = s.phase === 'paused';
-    if (!paused) setState({ phase: 'loading' });
-    retryStreamSource(a);
-    if (!paused) playAudio(a);
-    return;
-  }
-  finalizeTrackCache(false, true);
-  rt.reportEnd(false, true);
-  if (!a.src.startsWith('blob:') && !hubReachable() && waveHooks?.onStreamUnreachable()) {
-    if (getListenState().track !== track) return;
-    because('stream-offline');
-    if (rt.advance(true, false)) return;
-  }
-  onPlaybackFailed(s.error ?? 'Не удалось воспроизвести');
+  finishMediaFailure(a, track, onPlaybackFailed);
 }

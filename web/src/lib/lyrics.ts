@@ -20,6 +20,28 @@ export type LyricsVariant = Schemas['VariantOut'];
 
 export type LyricsSettings = Schemas['SettingsOut'];
 
+export type LyricLabOverview = Schemas['LyricLabOverviewOut'];
+
+export type LyricLabItem = Schemas['LyricLabItemOut'];
+
+export type LabTimingOption = Schemas['LabTimingOptionOut'];
+
+export type LabVerdict = NonNullable<LyricLabItem['verdict']>;
+
+export type LabSearchHit = Schemas['LabSearchHitOut'];
+
+export type LyricsPassport = Schemas['LyricsPassportOut'];
+
+export type PassportStep = Schemas['PassportStepOut'];
+
+const ruPlural = new Intl.PluralRules('ru');
+
+export function sourcesCountLabel(n: number): string {
+  const cat = ruPlural.select(n);
+  const word = cat === 'one' ? 'источник' : cat === 'few' ? 'источника' : 'источников';
+  return `${n} ${word}`;
+}
+
 export const KIND_LABEL: Record<LyricsKind, string> = { word: 'по словам', synced: 'по строкам', plain: 'без таймингов', none: 'нет текста' };
 
 /** The line that is sung at `ms` (-1: before the first one). */

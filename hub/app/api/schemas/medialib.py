@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import Field
 
-from app.api.schemas.playlists import PlaylistOut
+from app.api.schemas.playlists import PlaylistOut, PlaylistTransitionOut
 from app.library.schemas import NdSongOut
 from app.schema import Schema
 
@@ -77,6 +77,7 @@ class NdHomeOut(Schema):
 
 class PlaylistPageOut(PlaylistOut):
     tracks: list[NdSongOut] = []  # every track in its place; one without a file has `owned` false
+    transitions: dict[str, PlaylistTransitionOut] = {}
 
 
 class PlaylistAddIn(Schema):

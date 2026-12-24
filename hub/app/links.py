@@ -101,6 +101,18 @@ def playlist_open_url(playlist_id: int) -> str | None:
     return f"{base}/open?{urlencode({'pl': str(playlist_id)})}"
 
 
+def album_open_url(*, album_ref: str | None = None, nd_album_id: str | None = None) -> str | None:
+    """Direct «HomeMusic» link of a catalog/library album (`/open?album=<ref>` or `/open?nd_album=<id>`)."""
+    base = public_origin()
+    if not base:
+        return None
+    if ref := (album_ref or "").strip():
+        return f"{base}/open?{urlencode({'album': ref[:128]})}"
+    if nd := (nd_album_id or "").strip():
+        return f"{base}/open?{urlencode({'nd_album': nd[:128]})}"
+    return None
+
+
 def of_ids(ids: dict[str, str], urls: dict[str, str] | None = None, homemusic: str | None = None) -> dict[str, Any]:
     """`ids`: service -> the track's id there; `urls`: service -> a ready link."""
     urls = {**{k: URLS[k].format(v) for k, v in ids.items() if k in URLS}, **(urls or {})}

@@ -1,6 +1,7 @@
 import { usePlaylistIndex } from '../lib/playlistQueries';
 import { NoticeLine } from '../components/Notices';
 import { useDesktop } from '../lib/desktop';
+import { useDocumentVisible } from '../lib/visibility';
 import { openTagsSheet, tagKey, tagLabel, useTrackTags, type Tag } from '../lib/tags';
 import { PlayerLight } from '../components/PlayerLight';
 import { FileRow } from '../components/FileInfo';
@@ -735,10 +736,7 @@ function MobileCoverLyricsStage({
   );
 }
 
-/**
- * Live karaoke lyric line (+ translation when enabled) softly overlaid over the bottom of the mobile
- * album cover during playback, turning green with timestamp while scrubbing the seek bar.
- */
+/** Live karaoke lyric line overlaid over the bottom of the mobile album cover during playback. */
 function MobileCoverLyric({
   refId,
   songId,
@@ -750,6 +748,7 @@ function MobileCoverLyric({
   paused?: boolean;
   hidden?: boolean;
 }) {
+  const docVisible = useDocumentVisible();
   const text = useTrackLyrics(refId, songId);
   const lines = text?.lines;
   const hasTimed = Boolean(lines?.length);
@@ -774,7 +773,7 @@ function MobileCoverLyric({
 
   const wordy = text?.kind === 'word';
   useEffect(() => {
-    if (!playing || !hasTimed || paused || hidden || aiming) return;
+    if (!playing || !hasTimed || paused || hidden || !docVisible || aiming) return;
     let raf = 0;
     let last = 0;
     const tick = (now: number) => {
@@ -787,7 +786,7 @@ function MobileCoverLyric({
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [playing, hasTimed, paused, hidden, aiming, wordy]);
+  }, [playing, hasTimed, paused, hidden, docVisible, aiming, wordy]);
 
   if (hidden || !lines?.length) return null;
 

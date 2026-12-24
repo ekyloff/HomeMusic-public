@@ -198,3 +198,51 @@ def test_detect_trimmed_slice_blocks_repeated_chorus_jump():
     vocal = _synth_vocal(80, [(10, 60)])
     span = detect_trimmed_slice(lines, whisper, vocal_mono=vocal)
     assert span.trimmed is False
+
+
+def test_estimate_mms_window_crops_unscripted_intro_skit_and_guards_forced_jump():
+    from app.vocal_align import estimate_mms_window_ms
+
+    lyrics = [
+        "Это Philippe Patek это мой турбо Benz",
+        "Мы на рублёвке man курим жирный стиль",
+        "Это Philippe Patek это мой турбо Benz",
+        "Мы на рублёвке man курим жирный стиль",
+        "Это Patek Philippe мы весь город зажгли",
+        "На мне костюм на нём костюм мы не твои братаны",
+        "В округе так много звёзд прыгнуть хотят в облака",
+        "Работаю много не на заводе деньги идут",
+    ]
+    line_starts = [29_570 + i * 3600 for i in range(len(lyrics))]
+    skit_words = [
+        WordStamp(tok, 11_200 + i * 420, 11_500 + i * 420)
+        for i, tok in enumerate(
+            "У меня текут руки потому что последним подарком твоей подруги были часики стоимостью больше".split()
+        )
+    ]
+    sung_words = [
+        WordStamp(tok, line_starts[li] + wi * 320, line_starts[li] + wi * 320 + 250)
+        for li, ln in enumerate(lyrics)
+        for wi, tok in enumerate(ln.split())
+    ]
+    whisper = skit_words + sung_words
+
+    crop_start, crop_end = estimate_mms_window_ms(
+        lyrics, whisper, existing_line_starts_ms=line_starts, total_ms=198_000,
+    )
+    assert 27_500 <= crop_start <= 28_600
+    assert crop_end <= 198_000
+
+    # Plain-text mode (no existing_line_starts_ms) also crops the unscripted 11s..27s skit cleanly
+    plain_start, _ = estimate_mms_window_ms(lyrics, whisper, existing_line_starts_ms=None, total_ms=198_000)
+    assert 27_500 <= plain_start <= 28_600
+
+    # If stale forced_spans still drifted onto 11.9s..26.8s on lines 0..4, align_lyrics rejects the drifted forced spans
+    bad_forced: list[tuple[int, int]] = []
+    for li, ln in enumerate(lyrics):
+        base = (11_900 + li * 3000) if li < 5 else line_starts[li]
+        for wi, _tok in enumerate(ln.split()):
+            bad_forced.append((base + wi * 240, base + wi * 240 + 200))
+    out = align_lyrics(lyrics, whisper, existing_line_starts_ms=line_starts, forced_spans=bad_forced)
+    assert out.forced_aligned is False
+    assert int(out.aligned_lines[0]["t"]) >= 29_000

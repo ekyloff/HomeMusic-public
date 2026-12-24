@@ -8,7 +8,6 @@ import { closeFindFile, filePickerTarget, mergeStableCandidates, openFindFile, u
 import { fmtDuration } from '../lib/format';
 import { fileTaken, pause, useListen } from '../lib/listen';
 import { isUpload } from '../lib/listenTrack';
-import { fileReplaced } from '../lib/heard';
 import { useHubQuery } from '../lib/query';
 import { invalidateTrackEdited, queryClient } from '../lib/queryClient';
 import { qk } from '../lib/queryKeys';
@@ -447,8 +446,7 @@ function FilePicker({ track }: { track: FileSought & { library_track_id: number 
         return;
       }
       invalidateTrackEdited();
-      fileReplaced(track); // a copy kept on this device for offline is fetched anew
-      fileTaken(id); // playing it: from the new file, from its start
+      fileTaken(id, { ref: track.ref, autoplay: true });
       closeFindFile();
       if (existing == null) toast('Файл привязан к треку', 'success');
       else toast('Файл заменён. Прежний хранится 30 дней', 'success', { label: 'Сравнить', to: '/quality' });

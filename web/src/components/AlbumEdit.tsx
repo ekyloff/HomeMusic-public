@@ -1,4 +1,5 @@
 import { copyImage, copyText } from '../lib/share';
+import { openAlbumShare } from '../lib/sharePlaylist';
 import { useState } from 'react';
 import { api, invalidateCache } from '../api/client';
 import type { AlbumEditOut, AlbumEditTarget } from '../api/types';
@@ -43,6 +44,7 @@ export function LibraryAlbumMenu({ id, title, onSaved, onCover, onMerge, shared,
           head={{ title, sub: own === false ? 'Альбом из каталога' : own ? 'Свой альбом' : 'Альбом' }}
           onClose={menu.close}
           entries={[
+            { icon: 'share', label: 'Поделиться…', onSelect: () => openAlbumShare({ id: `lib:${id}`, name: title, albumRef: `lib:${id}`, cover_url: cover }) },
             { icon: 'copy', priority: 'title', label: 'Скопировать название', onSelect: () => void copyText(title) },
             cover && { icon: 'image', priority: 'cover', label: 'Скопировать обложку', onSelect: () => void copyImage(cover) },
             { icon: 'edit', priority: 'title', label: own === false ? 'Названия альбома…' : 'Переименовать', shortcut: 'F2', onSelect: () => setOpen('names') },

@@ -3,6 +3,7 @@ page — names, records, projects, who looks like the same artist."""
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -21,6 +22,16 @@ from app.models.artists import Artist, ArtistLook, ArtistName, ArtistRef, TrackA
 from app.models.catalog import CatalogCache
 from app.models.plays import PlayEvent
 from app.models.tidy import TidyProposal
+
+_PLACEHOLDER_ARTIST_RE = re.compile(
+    r"^(?:(?:и\s+)?ещ[её]\s+\d+\s+исполнител\w*|various\s+artists?|unknown\s+artist|неизвестный\s+исполнитель)$",
+    re.IGNORECASE,
+)
+
+
+def is_real_artist_name(name: str | None) -> bool:
+    cleaned = (name or "").strip()
+    return bool(cleaned) and not _PLACEHOLDER_ARTIST_RE.match(cleaned)
 
 
 async def shown(s: AsyncSession, found_: list[Any], *, exact: bool = False) -> list[Any]:

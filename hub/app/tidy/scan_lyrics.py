@@ -225,9 +225,19 @@ async def find_lyrics(
             for i in weak_of[tid]:
                 if _found_lyric_line(ours.get(i, ""), theirs, whole):
                     sung[tid].add(i)
-                elif f" {ours.get(i - 1, '')} {ours.get(i + 1, '')} " in whole and rest and (
-                    sum(f" {w} " in whole for w in rest) * 2 >= len(rest)
-                ):
+                    continue
+                prev_line = next((ours[k] for k in range(i - 1, -1, -1) if k in ours), None)
+                next_line = next((ours[k] for k in range(i + 1, len(lines)) if k in ours), None)
+                boundary_matches = (
+                    (f" {prev_line} {next_line} " in whole)
+                    if (prev_line is not None and next_line is not None)
+                    else whole.startswith(f" {next_line} ")
+                    if next_line is not None
+                    else whole.endswith(f" {prev_line} ")
+                    if prev_line is not None
+                    else False
+                )
+                if boundary_matches and rest and sum(f" {w} " in whole for w in rest) * 2 >= len(rest):
                     absent[tid][i].append({"source": f.source, "variant_id": f.variant_id})
         for i in sung[tid]:
             absent[tid].pop(i, None)
