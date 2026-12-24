@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Icon } from '../components/Icon';
 import { Button, Empty, Notice, PageHeader, Spinner } from '../components/ui';
-import { fmtSize, tracksWord } from '../lib/format';
+import { fmtSize, plural, tracksWord } from '../lib/format';
 import { api } from '../api/client';
 import { clearHeard, HEARD_LIMITS_GB, setHeardLimit, useHeardUsage } from '../lib/heard';
 import { useHubQuery } from '../lib/query';
@@ -17,10 +17,18 @@ import {
 } from '../lib/offlineAudit';
 import { attempt } from '../lib/ui';
 import { useHubReachable } from '../lib/reach';
-import { refreshWaveReserve, setWaveReserveSize, useWaveReserve, waveBudget, WAVE_SIZES } from '../lib/offlineWave';
+import {
+  clampWaveReserveSize,
+  estimateWaveReserveBytes,
+  MAX_WAVE_RESERVE,
+  refreshWaveReserve,
+  setWaveReserveSize,
+  useWaveReserve,
+  WAVE_PRESETS,
+} from '../lib/offlineWave';
 import { Link, navigate } from '../lib/router';
-import { confirmDialog } from '../lib/ui';
-import { startOfflineWave } from '../lib/wave';
+import { confirmDialog, toast } from '../lib/ui';
+import { hasOfflineWavePool, startOfflineWave } from '../lib/wave';
 import { isDesktop } from '../lib/desktop';
 
 /** «Офлайн» (from «Меню»): what is on this device and what the Hub keeps. The cache of what was heard (`lib/heard.ts`)
@@ -41,10 +49,64 @@ export function OfflinePage() {
   });
   const reserve = useWaveReserve();
   const online = useHubReachable();
+  const isCustomReserve = reserve.size > 0 && !WAVE_PRESETS.some((p) => p === reserve.size);
+  const [customDraft, setCustomDraft] = useState<string | null>(null);
+  const customWaveInput = customDraft ?? (isCustomReserve ? String(reserve.size) : '');
   const [room, setRoom] = useState<{ usage?: number; quota?: number } | null>(null);
   useEffect(() => {
     void navigator.storage?.estimate?.().then(setRoom).catch((e) => console.debug('storage estimate failed', e));
   }, [kept.bytes, reserve.bytes, heard.bytes]);
+
+  const parsedCustom = (() => {
+    const trimmed = customWaveInput.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return clampWaveReserveSize(n);
+  })();
+
+  const applyWaveSize = async (nextSize: number) => {
+    const target = clampWaveReserveSize(nextSize);
+    if (target === reserve.size) return;
+    if (target > reserve.size) {
+      const est = await navigator.storage?.estimate?.().catch((e) => {
+        console.debug('storage estimate failed', e);
+        return undefined;
+      });
+      const free = est?.quota != null ? est.quota - (est.usage ?? 0) : null;
+      const additionalNeed = Math.max(0, estimateWaveReserveBytes(target) - reserve.bytes);
+      if (
+        free != null
+        && additionalNeed > free
+        && !(await confirmDialog({
+          title: 'Запас волны может не поместиться',
+          body: `Для ${tracksWord(target)} нужно ещё около ${fmtSize(additionalNeed)}, а браузер даёт около ${fmtSize(Math.max(0, free))}. Скачается, сколько поместится.`,
+          okLabel: 'Применить',
+        }))
+      ) {
+        return;
+      }
+    }
+    await setWaveReserveSize(target);
+  };
+
+  const submitCustomWave = async () => {
+    const trimmed = customWaveInput.trim();
+    if (!trimmed) return;
+    const raw = Number(trimmed);
+    if (!Number.isFinite(raw) || raw < 0) {
+      toast(`Введите число от 1 до ${MAX_WAVE_RESERVE}`, 'info');
+      return;
+    }
+    if (raw > MAX_WAVE_RESERVE) {
+      toast(`Максимум для запаса волны — ${tracksWord(MAX_WAVE_RESERVE)}`, 'info');
+    }
+    const target = clampWaveReserveSize(raw);
+    setCustomDraft(null);
+    await applyWaveSize(target);
+  };
+
+  const canPlayOfflineWave = (reserve.ready > 0 || heard.count > 0 || kept.tracks > 0) && hasOfflineWavePool();
 
   const toggleLiked = async () => {
     setLikedBusy(true);
@@ -77,20 +139,22 @@ export function OfflinePage() {
               <h2 className="font-semibold">Кеш прослушанного</h2>
             </div>
             <p className="text-sm text-muted">
-              Что вы слушаете, остаётся на устройстве: снова включается сразу и играет без сети. Следующие треки очереди скачиваются заранее.
-              Когда место кончается, первыми уходят давно не игравшие — сначала те, что не в «Любимом» и не в плейлистах.
+              Треки, которые вы дослушали (от 70 % длины) или отметили ♥, остаются на устройстве с обложкой и текстом: включаются мгновенно и играют без сети.
+              Ближайшие треки очереди подготавливаются заранее для игры без обрывов, а ранние пропуски новых треков удаляются через 5 минут.
             </p>
             <div role="group" aria-label="Размер кеша" className="flex flex-wrap gap-2">
               {HEARD_LIMITS_GB.map((gb) => (
                 <button key={gb} type="button" aria-pressed={heard.limit === gb * 2 ** 30}
-                  className={`rounded-full px-3 py-2 text-sm ${heard.limit === gb * 2 ** 30 ? 'bg-fg font-semibold text-bg' : 'bg-raised hover:bg-hover'}`}
+                  className={`min-h-11 rounded-full px-3.5 py-2 text-sm tabular-nums ${heard.limit === gb * 2 ** 30 ? 'bg-fg font-semibold text-bg' : 'bg-raised hover:bg-hover'}`}
                   onClick={() => setHeardLimit(gb)}>
                   {gb ? `${gb} ГБ` : 'Выключено'}
                 </button>
               ))}
             </div>
-            <p className="text-sm text-muted" role="status">
-              {heard.count ? `${tracksWord(heard.count)} · ${fmtSize(heard.bytes)}${heard.limit ? ` из ${fmtSize(heard.limit)}` : ''}` : 'Пока пусто'}
+            <p className="text-sm tabular-nums text-muted" role="status">
+              {heard.count
+                ? `${tracksWord(heard.committedCount)}${heard.count > heard.committedCount ? ` (+${heard.count - heard.committedCount} в предзапасе)` : ''} · ${fmtSize(heard.bytes)}${heard.limit ? ` из ${fmtSize(heard.limit)}` : ''}`
+                : 'Пока пусто'}
             </p>
             {heard.count > 0 && <Button small icon="trash" onClick={() => void clearCache()}>Очистить кеш</Button>}
           </section>
@@ -115,26 +179,72 @@ export function OfflinePage() {
               <Icon name="wave" size={20} className="text-accent" />
               <h2 className="font-semibold">Офлайн-волна</h2>
             </div>
-            <div role="group" aria-label="Размер запаса" className="flex flex-wrap gap-2">
-              {WAVE_SIZES.map((size) => (
+            <p className="text-sm text-muted">
+              Карусель свежих открытий для «Моей волны» (до {MAX_WAVE_RESERVE} треков), которых ещё нет в вашем кеше. Дослушанный трек переходит в постоянный кеш и освобождает ячейку под новый, а без сети волна играет сразу по всему кешу устройства.
+            </p>
+            <div role="group" aria-label="Размер запаса" className="flex flex-wrap items-center gap-2">
+              {WAVE_PRESETS.map((size) => (
                 <button key={size} type="button" aria-pressed={reserve.size === size}
-                  className={`rounded-full px-3 py-2 text-sm ${reserve.size === size ? 'bg-fg font-semibold text-bg' : 'bg-raised hover:bg-hover'}`}
-                  onClick={() => void setWaveReserveSize(size)}>
+                  className={`min-h-11 rounded-full px-3.5 py-2 text-sm tabular-nums ${reserve.size === size ? 'bg-fg font-semibold text-bg' : 'bg-raised hover:bg-hover'}`}
+                  onClick={() => {
+                    setCustomDraft(null);
+                    void applyWaveSize(size);
+                  }}>
                   {size ? tracksWord(size) : 'Выключено'}
                 </button>
               ))}
+              <form
+                className="inline-flex items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitCustomWave();
+                }}
+              >
+                <label className="sr-only" htmlFor="hm-custom-wave-size">
+                  Своё число треков офлайн-волны
+                </label>
+                <input
+                  id="hm-custom-wave-size"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={3}
+                  placeholder={`Своё (1–${MAX_WAVE_RESERVE})`}
+                  value={customWaveInput}
+                  onChange={(e) => setCustomDraft(e.target.value.replace(/[^\d]/g, ''))}
+                  aria-label="Своё число треков офлайн-волны"
+                  className={`min-h-11 w-36 rounded-full px-3.5 py-2 text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-accent ${
+                    isCustomReserve ? 'bg-fg font-semibold text-bg placeholder:text-bg/60' : 'bg-raised text-fg placeholder:text-muted'
+                  }`}
+                />
+                {parsedCustom !== null && parsedCustom !== reserve.size && (
+                  <Button small variant="primary" type="submit">
+                    Применить ({parsedCustom ? `${tracksWord(parsedCustom)} · ≈ ${fmtSize(estimateWaveReserveBytes(parsedCustom))}` : 'выключить'})
+                  </Button>
+                )}
+              </form>
             </div>
             {reserve.size === 0 ? (
-              <p className="text-sm text-muted">Запас «Моей волны» для прослушивания без сети.</p>
+              <div className="space-y-2">
+                <p className="text-sm text-muted">
+                  Предзагрузка новых открытий выключена — без интернета «Моя волна» всё равно будет играть по уже сохранённому кешу прослушанного и «Любимому».
+                </p>
+                {canPlayOfflineWave && (
+                  <Button small variant="primary" icon="play" onClick={() => {
+                    if (startOfflineWave()) navigate('/player', { overlay: !isDesktop() });
+                  }}>Слушать по кешу устройства</Button>
+                )}
+              </div>
             ) : (
               <>
-                <p className="text-sm text-muted" role="status">
-                  Готово {reserve.ready} из {reserve.size} · {fmtSize(reserve.bytes)} из {fmtSize(waveBudget(reserve.size))}
-                  {reserve.busy && ' · скачивается'}
+                <p className="text-sm tabular-nums text-muted" role="status">
+                  Готово {reserve.ready} из {reserve.size} · {fmtSize(reserve.bytes)} (оценка ≈ {fmtSize(estimateWaveReserveBytes(reserve.size))})
+                  {reserve.pendingSkips > 0 && ` · ${tracksWord(reserve.pendingSkips)} ${plural(reserve.pendingSkips, ['удалится', 'удалятся', 'удалятся'])} через 5 мин`}
+                  {reserve.busy && ' · докачивается'}
                 </p>
                 {reserve.problem && <p className="text-sm text-muted">{reserve.problem}</p>}
                 <div className="flex flex-wrap gap-2">
-                  {reserve.ready > 0 && <Button small variant="primary" icon="play" onClick={() => {
+                  {canPlayOfflineWave && <Button small variant="primary" icon="play" onClick={() => {
                     if (startOfflineWave()) navigate('/player', { overlay: !isDesktop() });
                   }}>Слушать офлайн</Button>}
                   {online && reserve.ready < reserve.size && <Button small icon="download" busy={reserve.busy}
@@ -197,7 +307,7 @@ export function OfflinePage() {
             <div role="group" aria-label="Лимит скачанных списков" className="flex flex-wrap gap-2">
               {OFFLINE_LIMITS_GB.map((gb) => (
                 <button key={gb} type="button" aria-pressed={offlineLimitGb === gb}
-                  className={`rounded-full px-3 py-2 text-sm ${offlineLimitGb === gb ? 'bg-fg font-semibold text-bg' : 'bg-raised hover:bg-hover'}`}
+                  className={`min-h-11 rounded-full px-3.5 py-2 text-sm tabular-nums ${offlineLimitGb === gb ? 'bg-fg font-semibold text-bg' : 'bg-raised hover:bg-hover'}`}
                   onClick={() => setOfflineLimitGb(gb)}>
                   {gb ? `${gb} ГБ` : 'Без лимита'}
                 </button>

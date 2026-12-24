@@ -270,14 +270,14 @@ export const sourceLabel = codeLabel({
 export const waveOriginLabel = codeLabel({
   home_card: 'Главная', catalog_card: 'Каталог', track_menu: 'Меню трека', artist_menu: 'Меню: по исполнителю',
   player: 'Плеер', artist_page: 'Страница исполнителя', radio: 'Радиостанции', search_file: 'Файл из поиска',
-  restart: 'Перезапуск', not_recorded: 'не записано',
+  offline_wave: 'Офлайн-волна', restart: 'Перезапуск', not_recorded: 'не записано',
 }, 'не записано');
 
 /** Where a list was launched (`launch_origin`). */
 export const launchOriginLabel = codeLabel({
   mix_page: 'Страница микса', mix_page_track: 'Трек на странице микса', mix_card: 'Карточка микса', nd_playlist: 'Плейлист микса',
   album: 'Альбом', artist: 'Исполнитель', playlist: 'Плейлист', liked: 'Любимое', search: 'Поиск', queue: 'Очередь',
-  library: 'Библиотека', wave: 'Волна',
+  library: 'Библиотека', wave: 'Волна', offline_wave: 'Офлайн-волна',
 }, 'не записано');
 
 /** What a wave was started from (`seed_kind`). */

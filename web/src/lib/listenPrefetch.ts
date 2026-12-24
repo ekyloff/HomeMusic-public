@@ -1,9 +1,9 @@
 import { api } from '../api/client';
+import { prefetchHeardAhead } from './heard';
 import { updateMediaTitle } from './listenMedia';
 import {
   AHEAD,
   getListenState,
-  heard,
   onWave,
   openLocalAudio,
   playbackRef,
@@ -78,7 +78,11 @@ export function prefetchNext() {
       prefetching.delete(ref);
     }
   }
-  for (const t of ahead.slice(0, 2)) if (!(s.context.startsWith('wave:') && waveAudio(t.ref)) && !keptPlays(t)) heard(t, playbackRef(t), t.file, true);
+  const lookahead = ahead
+    .slice(0, 2)
+    .filter((t) => !(s.context.startsWith('wave:') && waveAudio(t.ref)) && !keptPlays(t))
+    .map((t) => ({ track: t, ref: playbackRef(t) }));
+  prefetchHeardAhead(lookahead);
   for (const [ref, how] of want) {
     prefetching.get(ref)?.ctl.abort();
     const ctl = new AbortController();

@@ -14,10 +14,22 @@ export const audioBlobId = (folder: AudioFolder, key: string): string => `${fold
 
 const openUrls = new Map<string, string>(); // blobId -> blob: URL (Map insertion order = LRU)
 let pinnedId: string | null = null;
+let outgoingPinnedId: string | null = null; // secondary pin while crossfade tail finishes fading out
 const pendingRevoke = new Map<string, string[]>(); // pinned blobId -> replaced/evicted URLs waiting for unpin
 
+const isPinnedId = (id: string): boolean => id === pinnedId || id === outgoingPinnedId;
+
+function flushDeferred(id: string) {
+  if (isPinnedId(id)) return;
+  const deferred = pendingRevoke.get(id);
+  if (deferred) {
+    pendingRevoke.delete(id);
+    for (const url of deferred) URL.revokeObjectURL(url);
+  }
+}
+
 function revokeLaterOrNow(id: string, url: string) {
-  if (id === pinnedId) {
+  if (isPinnedId(id)) {
     const list = pendingRevoke.get(id);
     if (list) list.push(url);
     else pendingRevoke.set(id, [url]);
@@ -30,7 +42,7 @@ function evictOverflow() {
   if (openUrls.size <= MAX_OPEN_BLOBS) return;
   for (const [id, url] of openUrls) {
     if (openUrls.size <= MAX_OPEN_BLOBS) break;
-    if (id === pinnedId) continue;
+    if (isPinnedId(id)) continue;
     openUrls.delete(id);
     URL.revokeObjectURL(url);
   }
@@ -41,9 +53,9 @@ export function cachedAudioBlob(folder: AudioFolder, key: string): string | unde
   return openUrls.get(audioBlobId(folder, key));
 }
 
-/** True while the given OPFS audio blob is pinned by the active player. */
+/** True while the given OPFS audio blob is pinned by the active player (or fading crossfade tail). */
 export function isAudioBlobPinned(folder: AudioFolder, key: string): boolean {
-  return pinnedId === audioBlobId(folder, key);
+  return isPinnedId(audioBlobId(folder, key));
 }
 
 /** Pin the currently playing blob ID so LRU eviction or invalidation cannot revoke it mid-playback. */
@@ -51,13 +63,16 @@ export function pinAudioBlob(id: string | null) {
   if (pinnedId === id) return;
   const previous = pinnedId;
   pinnedId = id;
-  if (previous) {
-    const deferred = pendingRevoke.get(previous);
-    if (deferred) {
-      pendingRevoke.delete(previous);
-      for (const url of deferred) URL.revokeObjectURL(url);
-    }
-  }
+  if (previous) flushDeferred(previous);
+  evictOverflow();
+}
+
+/** Keep an outgoing crossfading track's blob alive until its fade-out ramp completes. */
+export function pinOutgoingAudioBlob(id: string | null) {
+  if (outgoingPinnedId === id) return;
+  const previous = outgoingPinnedId;
+  outgoingPinnedId = id;
+  if (previous) flushDeferred(previous);
   evictOverflow();
 }
 

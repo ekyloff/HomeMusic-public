@@ -1,30 +1,62 @@
 import { useSyncExternalStore } from 'react';
 import { ApiError, api } from '../api/client';
-import type { MixMode, PlayEventIn, WaveOrigin, WaveOut, WaveSeedIn, WaveTagFilter, WaveTrackOut } from '../api/types';
-import { ofHiddenArtist } from './dislikes';
+import type { MixMode, PlayEventIn, TrackOut, WaveOrigin, WaveOut, WaveSeedIn, WaveTagFilter, WaveTrackOut } from '../api/types';
+import { isDislikedTrack, ofHiddenArtist } from './dislikes';
 import { hubEvents } from './events';
-import { getListenState, listStamp, listenAll, next, onListeningRestored, replaceUpcoming, subscribeListening } from './listen';
-import { type ListenTrack } from './listenTrack';
-import { heardWaveTrack, notePersonalWave, OFFLINE_WAVE, offlineWaveTracks, waveAudio, waveReserveEnabled } from './offlineWave';
+import { heardPlayableTracks } from './heard';
+import {
+  getListenState,
+  listStamp,
+  listenAll,
+  next,
+  onListeningRestored,
+  registerWaveRecoveryHooks,
+  replaceUpcoming,
+  setPlayingContext,
+  subscribeListening,
+} from './listen';
+import { onDevice } from './listenState';
+import type { ListenTrack } from './listenTrack';
+import { keptPlayableTracks } from './offline';
+import {
+  OFFLINE_WAVE,
+  cancelSkipWaveTrack,
+  graduateWaveTrack,
+  heardWaveTrack,
+  notePersonalWave,
+  offlineWaveTracks,
+  readWaveEntryCopy,
+  scheduleSkipWaveTrack,
+  setWaveBufferingProbe,
+} from './offlineWave';
 import { onPlayEvent } from './plays';
+import { hubReachable, onHubBack, onHubReach } from './reach';
 import { navigate } from './router';
 import { tastePath } from './taste';
 import { toast, toastError } from './ui';
-import { hubReachable, onHubBack, onHubReach } from './reach';
 
-/** «Моя волна»: an endless stream the Hub picks for the user, 5 tracks at a time
- * (`POST /api/wave/start`, then `POST /api/wave/{id}/next`).
+/** «Моя волна»: one continuous stream across online and offline.
  *
- * The page's own mini player plays it (`lib/listen.ts`, context `wave:<id>`): each time a wave track starts, and after a ♥ of one, the events since the
- * last call go to the Hub with the refs still ahead, and the answer replaces them (`replaceUpcoming`) — so the
- * stream is picked again after every action. The same events go to /api/plays/events as always (the Hub stores an
- * event_id once).
- *
- * Another list started in the page player ends the wave. */
+ * - Online (`wave:<session_id>`): the Hub picks 5 tracks at a time (`POST /api/wave/start`, `POST /api/wave/{id}/next`),
+ *   adapting immediately after every start, skip, finish, ♥, mode switch, or tag filter.
+ * - Offline (`wave:offline` or seamless reserve takeover): mixes the entire device cache — fresh uncached discoveries
+ *   from `offlineWave` (`wave/`) interleaved with cached familiar songs from `heard/` and `audio/` («Любимое» &
+ *   playlists) according to the active Wave character mode, with artist spacing and zero repeats.
+ * - Bidirectional handoff:
+ *   * `Online -> Offline`: instant switch to local device mix without dead air (preserving any already-buffered
+ *     upcoming local tracks in queue).
+ *   * `Offline -> Online`: seamlessly starts or resumes the server Wave session on reconnect (including after `wave:offline`
+ *     cold launch or 24h `404` session expiry), flushing accumulated offline events and splicing live picks into the
+ *     upcoming queue WITHOUT interrupting the currently playing `<audio>`! */
 
 const RETRY_MS = 4000;
+const OFFLINE_QUEUE_BATCH = 40;
+const MAX_QUEUED_NEXT = 50;
+const MAX_PLAYED_BATCH = 200;
+const OFFLINE_ARTIST_GAP = 4;
 
 interface Session {
+  /** Empty string `''` when started offline (`wave:offline`) until upgraded on reconnect. */
   id: string;
   title: string;
   context: string;
@@ -47,18 +79,42 @@ interface Session {
 let session: Session | null = null;
 let pendingSession: Session | null = null;
 let sessionAccount: number | null = null;
+let draftMode: MixMode = 'normal';
 let draftTagFilter: WaveTagFilter = {};
 const SESSION_KEY = 'hm-wave-session:';
-let starting: string | null = null; // the seed being started ('' — the user's own wave)
+let starting: string | null = null;
 const subscribers = new Set<() => void>();
-let snapshot: { title: string | null; personal: boolean; starting: string | null; usingReserve: boolean; mode: MixMode | null; tagFilter: WaveTagFilter } = {
-  title: null, personal: false, starting: null, usingReserve: false, mode: null, tagFilter: {},
+let snapshot: {
+  title: string | null;
+  personal: boolean;
+  starting: string | null;
+  usingReserve: boolean;
+  mode: MixMode | null;
+  tagFilter: WaveTagFilter;
+} = {
+  title: null,
+  personal: false,
+  starting: null,
+  usingReserve: false,
+  mode: null,
+  tagFilter: {},
 };
+
+setWaveBufferingProbe(() => {
+  const s = getListenState();
+  return !s.local && (s.phase === 'resolving' || s.phase === 'loading');
+});
 
 function emit() {
   persistWave();
-  snapshot = { title: session?.title ?? null, personal: !!session?.personal, starting, usingReserve: !!session?.usingReserve,
-    mode: session?.mode ?? null, tagFilter: session?.tagFilter ?? draftTagFilter };
+  snapshot = {
+    title: session?.title ?? null,
+    personal: !!session?.personal,
+    starting,
+    usingReserve: !!session?.usingReserve,
+    mode: session?.mode ?? null,
+    tagFilter: session?.tagFilter ?? draftTagFilter,
+  };
   for (const fn of subscribers) fn();
 }
 
@@ -67,13 +123,27 @@ function persistWave() {
   try {
     const key = SESSION_KEY + sessionAccount;
     if (!session) localStorage.removeItem(key);
-    else localStorage.setItem(key, JSON.stringify({ id: session.id, title: session.title, personal: session.personal,
-      mode: session.mode, tagFilter: session.tagFilter,
-      refs: [...session.refs], songs: [...session.songs], pending: [...session.inFlight, ...session.pending] }));
+    else {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          id: session.id,
+          context: session.context,
+          title: session.title,
+          personal: session.personal,
+          mode: session.mode,
+          tagFilter: session.tagFilter,
+          usingReserve: session.usingReserve,
+          refs: Array.from(session.refs),
+          songs: Array.from(session.songs),
+          pending: [...session.inFlight, ...session.pending],
+        }),
+      );
+    }
   } catch { /* The current wave can still play without storage. */ }
 }
 
-/** Continue the same server session, including events that were still awaiting acknowledgement. */
+/** Continue the same wave session (online `wave:<id>` OR offline `wave:offline`), including unacknowledged events. */
 export function restoreWave(account: number | null) {
   if (sessionAccount === account) return;
   sessionAccount = account;
@@ -86,29 +156,54 @@ export function restorePlayerWave() {
   pendingSession = null;
   const account = sessionAccount;
   const st = getListenState();
-  if (account !== null && st.track && st.context.startsWith('wave:') && st.context !== OFFLINE_WAVE) {
-    const id = st.context.slice('wave:'.length);
-    let saved: { id?: string; title?: string; personal?: boolean; mode?: MixMode; tagFilter?: WaveTagFilter; refs?: string[]; songs?: string[]; pending?: PlayEventIn[] } | null = null;
-    try { saved = JSON.parse(localStorage.getItem(SESSION_KEY + account) ?? 'null'); } catch { /* rebuild from the queue */ }
-    if (saved?.id !== id) saved = null;
-    session = { id, title: typeof saved?.title === 'string' ? saved.title : 'Моя волна', context: st.context,
-      personal: saved?.personal === true, mode: saved?.mode,
+  if (account !== null && st.track && st.context.startsWith('wave:')) {
+    const isOfflineCtx = st.context === OFFLINE_WAVE;
+    const id = isOfflineCtx ? '' : st.context.slice('wave:'.length);
+    let saved: {
+      id?: string;
+      context?: string;
+      title?: string;
+      personal?: boolean;
+      mode?: MixMode;
+      tagFilter?: WaveTagFilter;
+      usingReserve?: boolean;
+      refs?: string[];
+      songs?: string[];
+      pending?: PlayEventIn[];
+    } | null = null;
+    try {
+      saved = JSON.parse(localStorage.getItem(SESSION_KEY + account) ?? 'null');
+    } catch { /* rebuild from the queue */ }
+    if (saved && saved.id !== id && saved.context !== st.context) saved = null;
+    session = {
+      id,
+      title: typeof saved?.title === 'string' ? saved.title : 'Моя волна',
+      context: st.context,
+      personal: isOfflineCtx ? true : saved?.personal === true,
+      mode: saved?.mode ?? draftMode,
       tagFilter: saved?.tagFilter && typeof saved.tagFilter === 'object' ? saved.tagFilter : {},
-      refs: new Set([...(Array.isArray(saved?.refs) ? saved.refs.filter((r) => typeof r === 'string') : []), ...st.queue.map((t) => t.ref)]),
-      songs: new Set(Array.isArray(saved?.songs) ? saved.songs.filter((r) => typeof r === 'string') : []),
+      usingReserve: isOfflineCtx || saved?.usingReserve === true,
+      refs: new Set([
+        ...(Array.isArray(saved?.refs) ? saved.refs.filter((r): r is string => typeof r === 'string') : []),
+        ...st.queue.map((t) => t.ref),
+      ]),
+      songs: new Set(Array.isArray(saved?.songs) ? saved.songs.filter((r): r is string => typeof r === 'string') : []),
       pending: Array.isArray(saved?.pending) ? saved.pending.filter((e) => e && typeof e.event_id === 'string') : [],
-      inFlight: [], busy: false, again: false };
+      inFlight: [],
+      busy: false,
+      again: false,
+    };
     if (session.personal) {
-      notePersonalWave(id);
+      if (id) notePersonalWave(id);
       if (!hubReachable()) playFromReserve(session);
+      else if (isOfflineCtx || session.usingReserve) reconnectWave();
     }
   }
   emit();
 }
 
-// the player's saved session is played on from a moment after the page is up: its wave is picked up with it
 onListeningRestored(restorePlayerWave);
-window.addEventListener('pagehide', persistWave);
+if (typeof window !== 'undefined') window.addEventListener('pagehide', persistWave);
 
 function subscribe(fn: () => void) {
   subscribers.add(fn);
@@ -117,13 +212,12 @@ function subscribe(fn: () => void) {
   };
 }
 
-/** The playing wave's title (null — none), whether it is the listener's own («Моя волна», not one of a seed), and
- * the seed being started. */
 export function useWave() {
   return useSyncExternalStore(subscribe, () => snapshot);
 }
 
-export const seedKey = (seed?: WaveSeedIn | null) => (seed?.by_artist ? 'artist:' : '') + (seed?.ref ?? seed?.nd_song_id ?? seed?.artist_ref ?? seed?.nd_artist_id ?? '');
+export const seedKey = (seed?: WaveSeedIn | null) =>
+  (seed?.by_artist ? 'artist:' : '') + (seed?.ref ?? seed?.nd_song_id ?? seed?.artist_ref ?? seed?.nd_artist_id ?? '');
 
 type SeedTrack = { ref?: string | null; nd_song_id?: string | null; artist_ref?: string | null };
 export function trackSeed(t: SeedTrack): WaveSeedIn | null {
@@ -150,55 +244,217 @@ const listenTrack = (t: WaveTrackOut): ListenTrack => ({
   cover_small_url: t.cover_small_url,
   album_ref: t.album_ref,
   artist_ref: t.artist_ref,
-  artists: (t.artists?.length ? t.artists : [t.artist]).map((name) =>
-    ({ name, ...(t.artists?.length && name === t.artist && t.artist_ref ? { ref: t.artist_ref } : {}) })),
-  album: t.album_title ?? undefined, isrc: t.isrc ?? undefined,
+  artists: (t.artists?.length ? t.artists : [t.artist]).map((name) => ({
+    name,
+    ...(t.artists?.length && name === t.artist && t.artist_ref ? { ref: t.artist_ref } : {}),
+  })),
+  album: t.album_title ?? undefined,
+  isrc: t.isrc ?? undefined,
   year: t.release_date ? Number(t.release_date.slice(0, 4)) || undefined : undefined,
   duration_s: t.duration_s,
 });
 
-function remember(s: Session, w: WaveOut) {
-  for (const t of w.tracks) {
+const fromKeptTrackOut = (t: TrackOut): ListenTrack => ({
+  ref: t.ref,
+  nd_song_id: t.nd_song_id,
+  library_track_id: t.library_track_id,
+  file: t.file,
+  verified_audio_ref: t.verified_audio_ref,
+  title: t.title,
+  artist: t.artists?.length ? t.artists.join(', ') : t.artist,
+  cover_url: t.cover_url,
+  cover_small_url: t.cover_small_url,
+  album_ref: t.album_ref,
+  artist_ref: t.artist_ref,
+  artists: (t.artists?.length ? t.artists : [t.artist]).map((name) => ({
+    name,
+    ...(t.artists?.length && name === t.artist && t.artist_ref ? { ref: t.artist_ref } : {}),
+  })),
+  album: t.album_title ?? undefined,
+  isrc: t.isrc ?? undefined,
+  year: t.release_date ? Number(t.release_date.slice(0, 4)) || undefined : undefined,
+  duration_s: t.duration_s,
+});
+
+function rememberTracks(s: Session, tracks: readonly { ref: string; nd_song_id?: string | null }[]) {
+  for (const t of tracks) {
     s.refs.add(t.ref);
     if (t.nd_song_id) s.songs.add(t.nd_song_id);
   }
 }
 
-/** A finite queue on this device. Its actual plays still go to the normal history outbox. */
-export function startOfflineWave(): boolean {
-  const tracks = offlineWaveTracks().map(listenTrack).filter((track) => !ofHiddenArtist(track));
+function remember(s: Session, w: WaveOut) {
+  rememberTracks(s, w.tracks);
+}
+
+// --- Full-device-cache Offline Wave Mixer (`wave/` fresh pool + `heard/` + `audio/` kept lists) --------------
+
+function canonicalDeviceId(t: ListenTrack): string {
+  if (t.library_track_id != null) return `lib:${t.library_track_id}`;
+  if (t.nd_song_id) return `nd:${t.nd_song_id}`;
+  return t.ref;
+}
+
+function artistKeysOf(t: ListenTrack): string[] {
+  const raw = t.artists?.length ? t.artists.map((a) => a.name) : t.artist.split(',');
+  return raw.map((s) => s.trim().toLocaleLowerCase('ru')).filter(Boolean);
+}
+
+function blockedOfflineTrack(t: ListenTrack): boolean {
+  return (
+    !!t.unavailable
+    || ofHiddenArtist(t)
+    || isDislikedTrack({ track_id: t.library_track_id, ref: t.ref, nd_song_id: t.nd_song_id })
+  );
+}
+
+/** True whenever ANY local audio exists on this device (`wave/` pool, `heard/` cache, or `audio/` downloaded lists). */
+export function hasOfflineWavePool(): boolean {
+  if (offlineWaveTracks().some((t) => !blockedOfflineTrack(listenTrack(t)))) return true;
+  if (heardPlayableTracks().some((t) => !blockedOfflineTrack(t))) return true;
+  return keptPlayableTracks().some((t) => !blockedOfflineTrack(fromKeptTrackOut(t)));
+}
+
+function shuffleCopy<T>(items: readonly T[]): T[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+/** Build a balanced Offline Wave queue blending fresh `wave/` discoveries with the entire local device cache
+ * (`heard/` + `audio/` «Любимое»/playlists), honoring Wave character mode and artist spacing. */
+export function buildOfflineWaveQueue(
+  mode: MixMode = 'normal',
+  excludeIds: ReadonlySet<string> = new Set(),
+  recentArtistsSeed: readonly string[][] = [],
+  limit = OFFLINE_QUEUE_BATCH,
+): ListenTrack[] {
+  const freshRaw = offlineWaveTracks().map(listenTrack).filter((t) => !blockedOfflineTrack(t));
+  const freshIds = new Set(freshRaw.map(canonicalDeviceId));
+
+  const seenCached = new Set<string>(freshIds);
+  const cachedAll: ListenTrack[] = [];
+  // Put downloaded «Любимое»/playlists and committed `heard` into one deduplicated familiar pool.
+  for (const t of [...keptPlayableTracks().map(fromKeptTrackOut), ...heardPlayableTracks()]) {
+    if (blockedOfflineTrack(t)) continue;
+    const id = canonicalDeviceId(t);
+    if (seenCached.has(id) || seenCached.has(t.ref)) continue;
+    seenCached.add(id);
+    seenCached.add(t.ref);
+    cachedAll.push(t);
+  }
+
+  let fresh = freshRaw.filter((t) => !excludeIds.has(t.ref) && !excludeIds.has(canonicalDeviceId(t)));
+  let cached = shuffleCopy(cachedAll.filter((t) => !excludeIds.has(t.ref) && !excludeIds.has(canonicalDeviceId(t))));
+
+  // If every cached song was already heard in a marathon offline session, recycle cached tracks rather than stopping!
+  if (!fresh.length && !cached.length && cachedAll.length > 0) {
+    cached = shuffleCopy(cachedAll);
+  }
+
+  const familiarShare =
+    mode === 'favorites' ? 0.72 : mode === 'discover' ? 0.0 : mode === 'popular' ? 0.3 : 0.28;
+
+  const out: ListenTrack[] = [];
+  const historyArtists: string[][] = [...recentArtistsSeed];
+  let famPicked = 0;
+
+  const pickWithGap = (pool: ListenTrack[]): ListenTrack | null => {
+    if (!pool.length) return null;
+    for (const gap of [OFFLINE_ARTIST_GAP, 2, 1, 0]) {
+      const windowArtists = gap > 0 ? new Set(historyArtists.slice(-gap).flat()) : null;
+      const idx = windowArtists
+        ? pool.findIndex((cand) => artistKeysOf(cand).every((a) => !windowArtists.has(a)))
+        : 0;
+      if (idx >= 0) {
+        const [chosen] = pool.splice(idx, 1);
+        return chosen ?? null;
+      }
+    }
+    return pool.shift() ?? null;
+  };
+
+  while (out.length < limit && (fresh.length > 0 || cached.length > 0)) {
+    const wantFamiliar =
+      fresh.length === 0
+      || (cached.length > 0 && familiarShare > 0 && famPicked + 1 <= familiarShare * (out.length + 1) + 0.35);
+    let nextTrack = wantFamiliar ? pickWithGap(cached) : pickWithGap(fresh);
+    let fromCached = wantFamiliar && nextTrack !== null;
+    if (!nextTrack) {
+      nextTrack = wantFamiliar ? pickWithGap(fresh) : pickWithGap(cached);
+      fromCached = !wantFamiliar && nextTrack !== null;
+    }
+    if (!nextTrack) break;
+    if (fromCached) famPicked++;
+    out.push(nextTrack);
+    historyArtists.push(artistKeysOf(nextTrack));
+  }
+  return out;
+}
+
+/** Start «Моя волна» offline across the entire device cache while keeping a live `Session` ready to upgrade online. */
+export function startOfflineWave(modeOverride?: MixMode): boolean {
+  const mode = modeOverride ?? session?.mode ?? draftMode;
+  const tracks = buildOfflineWaveQueue(mode);
   if (!tracks.length) return false;
-  end();
+  const s: Session = {
+    id: '',
+    title: 'Моя волна',
+    context: OFFLINE_WAVE,
+    personal: true,
+    mode,
+    tagFilter: { ...draftTagFilter },
+    usingReserve: true,
+    refs: new Set(),
+    songs: new Set(),
+    pending: [],
+    inFlight: [],
+    busy: false,
+    again: false,
+  };
+  rememberTracks(s, tracks);
   listenAll(tracks, { shuffle: false, context: OFFLINE_WAVE, origin: 'offline_wave', page: '/' });
+  if (getListenState().context === OFFLINE_WAVE) activate(s);
+  else if (getListenState().pending?.context === OFFLINE_WAVE) pendingSession = s;
   return true;
 }
 
-function playFromReserve(s: Session): boolean {
+function playFromReserve(s: Session, preserveBuffered = true): boolean {
   const state = getListenState();
-  if (!s.personal || !waveReserveEnabled() || state.context !== s.context || !state.track) return false;
-  const heard = new Set(state.queue.slice(0, state.index + 1).map((track) => track.ref));
-  const nextUp = new Map(state.queue.slice(state.index + 1).filter((track) => waveAudio(track.ref))
-    .map((track) => [track.ref, track]));
-  for (const item of offlineWaveTracks()) {
-    if (!heard.has(item.ref) && !nextUp.has(item.ref)) nextUp.set(item.ref, listenTrack(item));
+  if (!s.personal || state.context !== s.context || !state.track) return false;
+  const playedSlice = state.queue.slice(0, state.index + 1);
+  const excludeIds = new Set<string>([
+    ...s.refs,
+    ...playedSlice.flatMap((t) => [t.ref, canonicalDeviceId(t)]),
+  ]);
+  // Keep any immediate upcoming tracks that are ALREADY buffered locally on device (unless switching mode explicitly).
+  const preservedLocal = preserveBuffered
+    ? state.queue.slice(state.index + 1).filter((t) => onDevice(t, state.context) && !blockedOfflineTrack(t))
+    : [];
+  for (const t of preservedLocal) {
+    excludeIds.add(t.ref);
+    excludeIds.add(canonicalDeviceId(t));
   }
+  const recentArtists = [...playedSlice.slice(-OFFLINE_ARTIST_GAP), ...preservedLocal].map(artistKeysOf);
+  const blended = buildOfflineWaveQueue(s.mode ?? draftMode, excludeIds, recentArtists);
+  const combined = [...preservedLocal, ...blended];
+  if (!combined.length) return false;
+
   s.usingReserve = true;
-  for (const track of nextUp.values()) {
-    s.refs.add(track.ref);
-    if (track.nd_song_id) s.songs.add(track.nd_song_id);
-  }
-  replaceUpcoming([...nextUp.values()]);
+  rememberTracks(s, combined);
+  replaceUpcoming(combined);
   emit();
   return true;
 }
 
-/** Starts the user's own wave, or one from a track or an artist («Волна по треку»). `origin` — where it was started
- * (analytics only, the Hub keeps it with the session). */
 export async function startWave(seed: WaveSeedIn | null | undefined, origin: WaveOrigin): Promise<boolean> {
   if (starting !== null) return false;
   if (!seed && !hubReachable()) {
     if (startOfflineWave()) return true;
-    toast('Нет сохранённых треков для офлайн-волны', 'info');
+    toast('На устройстве пока нет сохранённых треков для офлайн-волны', 'info');
     return false;
   }
   starting = seedKey(seed);
@@ -206,19 +462,34 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   const stamp = listStamp();
   try {
     const tagFilter = !seed && Object.keys(draftTagFilter).length ? draftTagFilter : undefined;
-    const w = await api.waveStart({ seed: seed ?? null, origin, client: 'pwa', ...(tagFilter ? { tag_filter: tagFilter } : {}) });
-    // something else was started while the wave was being picked: that is what the listener wants now
+    const w = await api.waveStart({
+      seed: seed ?? null,
+      origin,
+      client: 'pwa',
+      ...(tagFilter ? { tag_filter: tagFilter } : {}),
+    });
     if (listStamp() !== stamp) return false;
     if (!w.tracks.length) {
       toast('Волна пока пустая: попробуйте чуть позже', 'error');
       return false;
     }
-    const s: Session = { id: w.session_id, title: w.title, context: `wave:${w.session_id}`, personal: !w.seed, mode: w.mode,
+    const s: Session = {
+      id: w.session_id,
+      title: w.title,
+      context: `wave:${w.session_id}`,
+      personal: !w.seed,
+      mode: w.mode,
       tagFilter: w.tag_filter ?? tagFilter ?? {},
-      refs: new Set(), songs: new Set(), pending: [], inFlight: [], busy: false, again: false };
+      refs: new Set(),
+      songs: new Set(),
+      pending: [],
+      inFlight: [],
+      busy: false,
+      again: false,
+    };
+    draftMode = w.mode;
     remember(s, w);
     const tracks = w.tracks.map(listenTrack);
-    // A wave is a new list even when its seed is already playing; listen() would only toggle pause.
     listenAll(tracks, { shuffle: false, context: s.context });
     if (getListenState().context === s.context) activate(s);
     else if (getListenState().pending?.context === s.context) pendingSession = s;
@@ -226,7 +497,6 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   } catch (e) {
     if (listStamp() !== stamp) return false;
     if (!seed && e instanceof ApiError && e.status === 0 && startOfflineWave()) return true;
-    // the user's own wave has nothing to start from: the artists are picked first, and the wave starts from there
     if (!seed && e instanceof ApiError && e.status === 409) navigate(tastePath('wave'));
     else toastError(e);
     return false;
@@ -236,44 +506,119 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   }
 }
 
-/** Switches the active personal wave's character mode immediately, rebuilding its upcoming queue. */
+/** Switches the active personal wave's character mode immediately (works both online AND in offline full-cache mix!). */
 export function setWaveMode(mode: MixMode): boolean {
+  draftMode = mode;
   const s = session;
-  if (!s || !s.personal || s.usingReserve || !hubReachable()) return false;
-  if (getListenState().context !== s.context) return false;
+  if (!s || !s.personal || getListenState().context !== s.context) return false;
   s.mode = mode;
+  if (!hubReachable() || s.usingReserve || !s.id) {
+    s.pendingMode = mode;
+    playFromReserve(s, false);
+    return true;
+  }
   s.pendingMode = mode;
   emit();
   void ask();
   return true;
 }
 
-/** Updates `yes`/`no` tag chips for the active personal wave (or saves them for the next wave start). */
 export function setWaveTagFilter(nextFilter: WaveTagFilter): boolean {
   draftTagFilter = { ...nextFilter };
   const s = session;
-  if (!s || !s.personal || s.usingReserve || !hubReachable() || getListenState().context !== s.context) {
+  if (!s || !s.personal || getListenState().context !== s.context) {
     emit();
     return false;
   }
   s.tagFilter = { ...nextFilter };
   s.pendingTagFilter = { ...nextFilter };
   emit();
-  void ask();
-  return true;
+  if (hubReachable() && !s.usingReserve && s.id) {
+    void ask();
+    return true;
+  }
+  return false;
 }
 
-/** The events since the last call and the refs still ahead go to the Hub; its picks replace them. */
+/** Upgrade an offline-launched `wave:offline` session (or a 24h-expired `404` session) to a live server Wave session
+ * in the background WITHOUT interrupting the currently playing `<audio>`. */
+async function bootstrapOnlineSession(s: Session, expiredId?: string): Promise<void> {
+  if (!hubReachable() || session !== s || getListenState().context !== s.context) return;
+  if (s.busy) {
+    s.again = true;
+    return;
+  }
+  s.busy = true;
+  const oldContext = s.context;
+  const tagFilter = s.tagFilter && Object.keys(s.tagFilter).length ? s.tagFilter : undefined;
+  try {
+    const w = await api.waveStart({
+      seed: null,
+      mode: s.pendingMode ?? s.mode,
+      origin: expiredId ? 'restart' : 'offline_wave',
+      restart_of: expiredId || undefined,
+      client: 'pwa',
+      ...(tagFilter ? { tag_filter: tagFilter } : {}),
+    });
+    if (session !== s || getListenState().context !== oldContext || !hubReachable()) return;
+    const nextContext = `wave:${w.session_id}`;
+    s.id = w.session_id;
+    s.context = nextContext;
+    s.title = w.title || s.title;
+    s.mode = w.mode;
+    s.pendingMode = undefined;
+    s.pendingTagFilter = undefined;
+    if (w.tag_filter) s.tagFilter = w.tag_filter;
+    const after = getListenState();
+    const playedBefore = new Set([
+      ...s.refs,
+      ...after.queue.slice(0, after.index + 1).map((t) => t.ref),
+    ]);
+    const freshTracks = w.tracks.filter((t) => !playedBefore.has(t.ref) && !ofHiddenArtist(listenTrack(t)));
+    if (freshTracks.length) s.usingReserve = false;
+    setPlayingContext(nextContext);
+    notePersonalWave(w.session_id);
+    remember(s, w);
+
+    if (freshTracks.length) {
+      replaceUpcoming(freshTracks.map(listenTrack));
+    }
+    emit();
+    if (s.pending.length > 0 || freshTracks.length < 2) {
+      s.again = true;
+    }
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 0 && !s.usingReserve) {
+      playFromReserve(s);
+    } else {
+      console.debug('wave: online bootstrap deferred', e);
+    }
+  } finally {
+    s.busy = false;
+    persistWave();
+    if (s.again && session === s && hubReachable() && s.id) {
+      s.again = false;
+      void ask();
+    }
+  }
+}
+
 async function ask() {
   const s = session;
   if (!s || !hubReachable()) return;
+  if (!s.id) {
+    await bootstrapOnlineSession(s);
+    return;
+  }
   if (s.busy) {
     s.again = true;
     return;
   }
   const wasReserve = s.usingReserve;
+  let handedOff = false;
   s.busy = true;
-  const played = s.pending.splice(0);
+  const played = s.pending.splice(0, MAX_PLAYED_BATCH);
+  if (s.pending.length > 0) s.again = true;
   const mode = s.pendingMode;
   s.pendingMode = undefined;
   const tagFilter = s.pendingTagFilter;
@@ -281,7 +626,7 @@ async function ask() {
   s.inFlight = played;
   persistWave();
   const st = getListenState();
-  const queued = st.queue.slice(st.index + 1).map((t) => t.ref);
+  const queued = st.queue.slice(st.index + 1, st.index + 1 + MAX_QUEUED_NEXT).map((t) => t.ref);
   try {
     const w = await api.waveNext(s.id, {
       played,
@@ -292,6 +637,7 @@ async function ask() {
     if (session !== s || getListenState().context !== s.context) return;
     s.personal = !w.seed;
     s.mode = w.mode;
+    draftMode = w.mode;
     if (w.tag_filter) s.tagFilter = w.tag_filter;
     remember(s, w);
     emit();
@@ -309,31 +655,54 @@ async function ask() {
       }
       replaceUpcoming(tracks.map(listenTrack));
     } else if (w.pending || w.tracks.length) {
-      setTimeout(() => { if (session === s) void ask(); }, RETRY_MS);
+      setTimeout(() => {
+        if (session === s) void ask();
+      }, RETRY_MS);
     }
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
-      end(); // the session is over (a day without it): the queue plays out
+      // Server session expired after > 24h offline: seamlessly re-bootstrap a fresh personal session instead of dying!
+      s.pending.unshift(...played);
+      if (mode && !s.pendingMode) s.pendingMode = mode;
+      if (tagFilter !== undefined && s.pendingTagFilter === undefined) s.pendingTagFilter = tagFilter;
+      if (s.personal && session === s) {
+        const expiredId = s.id;
+        s.id = '';
+        s.inFlight = [];
+        s.busy = false;
+        handedOff = true;
+        await bootstrapOnlineSession(s, expiredId);
+        return;
+      }
+      end();
     } else {
-      s.pending.unshift(...played); // offline: with the next call
+      const permanentClientReject =
+        e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+      if (permanentClientReject) {
+        console.warn('wave: rejected batch dropped', e);
+      } else {
+        s.pending.unshift(...played);
+      }
       if (mode && !s.pendingMode) s.pendingMode = mode;
       if (tagFilter !== undefined && s.pendingTagFilter === undefined) s.pendingTagFilter = tagFilter;
       if (session === s && e instanceof ApiError && e.status === 0 && !s.usingReserve) playFromReserve(s);
     }
   } finally {
-    s.inFlight = [];
-    persistWave();
-    s.busy = false;
-    if (s.again && session === s) {
-      s.again = false;
-      void ask();
+    if (!handedOff) {
+      s.inFlight = [];
+      persistWave();
+      s.busy = false;
+      if (s.again && session === s) {
+        s.again = false;
+        void ask();
+      }
     }
   }
 }
 
 function activate(s: Session) {
   session = s;
-  if (s.personal) notePersonalWave(s.id);
+  if (s.personal && s.id) notePersonalWave(s.id);
   emit();
 }
 
@@ -351,22 +720,41 @@ subscribeListening(() => {
   }
   const s = session;
   if (s && (!st.track || st.context !== s.context)) return end();
-  if (st.track && st.phase === 'error' && (st.context === OFFLINE_WAVE || s?.usingReserve)
-      && st.index + 1 < st.queue.length) {
+  if (
+    st.track
+    && st.phase === 'error'
+    && (st.context === OFFLINE_WAVE || s?.usingReserve)
+    && st.index + 1 < st.queue.length
+  ) {
     queueMicrotask(() => {
       const current = getListenState();
       if (current.track === st.track && current.phase === 'error' && !current.pending) next();
     });
   }
-  // A quick skip can exhaust the queue without producing a playback start event.
-  if (!s || st.context !== s.context || !st.track || st.track.queued || st.track === s.refillAt
-    || st.index + 1 < st.queue.length) return;
+  if (!s || st.context !== s.context || !st.track || st.track.queued || st.track === s.refillAt) return;
+  const remainingAhead = st.queue.length - (st.index + 1);
+  const offlineOrReserve = !hubReachable() || s.usingReserve || !s.id;
+  if (offlineOrReserve ? remainingAhead > 2 : remainingAhead > 0) return;
   s.refillAt = st.track;
-  queueMicrotask(() => { if (session === s && getListenState().context === s.context) void ask(); });
+  queueMicrotask(() => {
+    const cur = getListenState();
+    if (session !== s || cur.context !== s.context || !cur.track) return;
+    const ahead = cur.queue.length - (cur.index + 1);
+    if (!hubReachable() || s.usingReserve || !s.id) {
+      if (ahead <= 2) {
+        if (hubReachable()) reconnectWave();
+        else playFromReserve(s);
+      }
+    } else if (ahead === 0) {
+      void ask();
+    }
+  });
 });
 
 onPlayEvent((e) => {
-  if (e.kind === 'start' && e.ref && (e.context === OFFLINE_WAVE || (session?.personal && e.context === session.context))) heardWaveTrack(e.ref);
+  if (e.kind === 'start' && e.ref && (e.context === OFFLINE_WAVE || (session?.personal && e.context === session.context))) {
+    heardWaveTrack(e.ref);
+  }
   if (e.context === 'queue') return;
   if (e.kind === 'progress' || e.kind === 'interrupted' || e.kind === 'error') return;
   if ((e.target_type && e.target_type !== 'track') || e.reverts_event_id) return;
@@ -376,14 +764,26 @@ onPlayEvent((e) => {
   if (!(e.ref && s.refs.has(e.ref)) && !(e.nd_song_id && s.songs.has(e.nd_song_id))) return;
   s.pending.push(e);
   persistWave();
-  if (e.kind === 'start' || e.kind === 'like' || e.kind === 'dislike') void ask();
+  if (hubReachable() && (e.kind === 'start' || e.kind === 'like' || e.kind === 'dislike')) void ask();
 });
 
-onHubReach((reachable) => { if (!reachable && session) playFromReserve(session); });
+registerWaveRecoveryHooks({
+  readWaveCopy: readWaveEntryCopy,
+  graduateWaveTrack,
+  scheduleSkipWaveTrack,
+  cancelSkipWaveTrack,
+  onStreamUnreachable: () => (session ? playFromReserve(session) : false),
+});
+
+onHubReach((reachable) => {
+  if (!reachable && session) playFromReserve(session);
+});
 const reconnectWave = () => {
   const s = session;
   if (!s || getListenState().context !== s.context || !hubReachable()) return;
   void ask();
 };
 onHubBack(reconnectWave);
-hubEvents.on('reconnect', () => { if (session?.usingReserve) reconnectWave(); });
+hubEvents.on('reconnect', () => {
+  if (session && (session.usingReserve || !session.id)) reconnectWave();
+});

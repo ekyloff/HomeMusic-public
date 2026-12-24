@@ -494,4 +494,68 @@ describe('service worker', () => {
     expect(assets.has(`${origin}/assets/Search-old.js`)).toBe(false);
     expect(assets.has(`${origin}/assets/index-new.js`)).toBe(true);
   });
+
+  it('isolates cached API snapshots per X-HomeMusic-Account header', async () => {
+    let onFetch: ((event: { request: Request; respondWith: (p: Promise<Response>) => void; waitUntil: (p: Promise<unknown>) => void }) => void) | undefined;
+    const stored = new Map<string, Response>();
+    let online = true;
+    runInNewContext(worker, {
+      Request,
+      Response,
+      Headers,
+      URL,
+      setTimeout,
+      clearTimeout,
+      self: {
+        location: { origin },
+        addEventListener(name: string, callback: typeof onFetch) {
+          if (name === 'fetch') onFetch = callback;
+        },
+      },
+      caches: {
+        open: async () => ({
+          match: async (k: string) => stored.get(k)?.clone(),
+          put: async (k: string, v: Response) => { stored.set(k, v); },
+          keys: async () => Array.from(stored.keys()).map((u) => new Request(u)),
+          delete: async (k: string) => stored.delete(k),
+        }),
+        keys: async () => ['hm-api-v1'],
+        delete: async () => true,
+      },
+      fetch: async (req: Request) => {
+        if (!online) throw new TypeError('Failed to fetch');
+        const acct = req.headers.get('x-homemusic-account') ?? 'anon';
+        return new Response(JSON.stringify({ account: acct }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    const ask = async (acct: string) => {
+      let response: Promise<Response> | undefined;
+      onFetch?.({
+        request: new Request(`${origin}/api/nd/liked`, { headers: { 'X-HomeMusic-Account': acct } }),
+        respondWith: (p) => { response = p; },
+        waitUntil: () => {},
+      });
+      const res = await response;
+      await new Promise((r) => setTimeout(r, 10));
+      return res;
+    };
+
+    expect(await (await ask('1'))?.json()).toEqual({ account: '1' });
+    expect(await (await ask('2'))?.json()).toEqual({ account: '2' });
+
+    online = false;
+    const off1 = await ask('1');
+    expect(off1?.headers.get('x-homemusic-kept')).toBe('1');
+    expect(await off1?.json()).toEqual({ account: '1' });
+
+    const off2 = await ask('2');
+    expect(off2?.headers.get('x-homemusic-kept')).toBe('1');
+    expect(await off2?.json()).toEqual({ account: '2' });
+
+    await expect(ask('3')).rejects.toThrow('Failed to fetch');
+  });
 });

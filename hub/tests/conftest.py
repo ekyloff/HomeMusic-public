@@ -92,7 +92,7 @@ def _clear_caches() -> None:
     from app import accounts, config, host_guard, security
     from app.ai import gpu_arbiter
     from app.library.navidrome import NavidromeAdmin, NavidromeHistory
-    from app.mixes import playlist_recs, sources, taste_build, wave_state
+    from app.mixes import playlist_recs, sources, taste_build, wave_pool, wave_state
     from app.providers import ytdlp_media
 
     config.get_settings.cache_clear()
@@ -118,6 +118,7 @@ def _clear_caches() -> None:
     ytdlp_media._media_hosts.clear()
     sources._lastfm_limiter = None
     wave_state._rt.clear()
+    wave_pool._reserve_pools.clear()
     taste_build.clear_profile_cache()
     playlist_recs.reset_cache()
 

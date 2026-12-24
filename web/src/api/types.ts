@@ -726,7 +726,7 @@ export type WaveTagFilter = Record<string, 'yes' | 'no'>;
 export type WaveStartIn = Omit<Schemas['WaveStartIn'], 'seed'> & { seed?: WaveSeedIn | null; autoplay?: boolean; tag_filter?: WaveTagFilter | null };
 
 export type WaveOrigin = 'home_card' | 'catalog_card' | 'track_menu' | 'artist_menu' | 'player' | 'artist_page' | 'radio'
-  | 'search_file' | 'restart' | 'autoplay';
+  | 'search_file' | 'offline_wave' | 'restart' | 'autoplay';
 
 export type WaveNextIn = Schemas['WaveNextIn'] & { tag_filter?: WaveTagFilter | null };
 

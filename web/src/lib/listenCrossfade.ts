@@ -1,4 +1,5 @@
 import { isCasting } from './chromecast';
+import { pinOutgoingAudioBlob } from './audioBlobs';
 import { applyDeckLoudness } from './audioGraph';
 import { applyVolume, hardPause } from './listenMedia';
 import {
@@ -71,6 +72,7 @@ export function cancelCrossfade() {
     cur.outgoing.pause();
     clearAudio(cur.outgoing);
   }
+  pinOutgoingAudioBlob(null);
   applyVolume();
 }
 
@@ -208,6 +210,7 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
       // Spotube UX: hold outgoing track metadata on player card until incoming track is louder (t >= 0.5)
       if (!cf.committed && t >= 0.5) {
         cf.committed = true;
+        pinOutgoingAudioBlob(rt.activeLocal?.blobId ?? null);
         hooks.startNow(cf.queue, cf.nextIndex, { auto: true, dir: 'next' }, cf.source, cf.incoming, true);
       }
 
@@ -219,6 +222,7 @@ export function tickSmartTransition(audio: HTMLAudioElement, hooks: CrossfadeHoo
         crossfadeIncomingGain = null;
         hardPause(cf.outgoing);
         clearAudio(cf.outgoing);
+        pinOutgoingAudioBlob(null);
         applyVolume();
       }
     };

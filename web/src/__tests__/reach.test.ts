@@ -95,4 +95,26 @@ describe('reach.noteAnswer', () => {
       vi.useRealTimers();
     }
   });
+
+  it('serves account-scoped hm-api-v1 cached copy offline without leaking across accounts', async () => {
+    const stored = new Map<string, Response>([
+      ['https://hub.test/api/playlists?__hm_acct=7', new Response(JSON.stringify({ owner: 7 }), { status: 200 })],
+      ['https://hub.test/api/playlists?__hm_acct=8', new Response(JSON.stringify({ owner: 8 }), { status: 200 })],
+    ]);
+    vi.stubGlobal('location', { href: 'https://hub.test/#/' });
+    vi.stubGlobal('caches', {
+      open: async () => ({
+        match: async (href: string) => stored.get(href)?.clone(),
+      }),
+    });
+    vi.stubGlobal('navigator', { onLine: false });
+    const reach = await import('../lib/reach');
+    await vi.waitFor(() => expect(reach.hubReachable()).toBe(false));
+
+    const r7 = await reach.hubFetch('/api/playlists', { headers: { 'X-HomeMusic-Account': '7' } });
+    expect(await r7.json()).toEqual({ owner: 7 });
+
+    const r8 = await reach.hubFetch('/api/playlists', { headers: { 'X-HomeMusic-Account': '8' } });
+    expect(await r8.json()).toEqual({ owner: 8 });
+  });
 });

@@ -17,7 +17,7 @@ import { useSyncExternalStore } from 'react';
 const PING = '/api/ping';
 /** A Hub busy with somebody's transfer may answer late; it is there all the same. Not answering this long twice in a
  * row is not being there: only then does the app go over to what is on the device. */
-const PING_TIMEOUT_MS = 8000;
+const PING_TIMEOUT_MS = 3500;
 /** A request without an answer this long: the Hub is asked whether it is there at all. */
 const SLOW_MS = 4000;
 const RETRY_FIRST_MS = 2000;
@@ -110,11 +110,19 @@ export const noteReached = () => set(true);
 /** The service worker's copies of what pages read (`public/sw.js`, `API`), by the request's full URL. */
 const API_CACHE = 'hm-api-v1';
 
-/** The copy of a read kept by the service worker, if it kept one. */
-async function keptCopy(input: string): Promise<Response | undefined> {
+/** The copy of a read kept by the service worker, if it kept one (matching account-scoped keys first). */
+async function keptCopy(input: string, headers?: HeadersInit): Promise<Response | undefined> {
   if (typeof caches === 'undefined') return undefined;
   try {
-    return await (await caches.open(API_CACHE)).match(new URL(input, location.href).href);
+    const cache = await caches.open(API_CACHE);
+    const base = new URL(input, location.href);
+    const acct = headers ? new Headers(headers).get('x-homemusic-account') : null;
+    if (acct) {
+      const scoped = new URL(base.href);
+      scoped.searchParams.set('__hm_acct', acct);
+      return await cache.match(scoped.href);
+    }
+    return await cache.match(base.href);
   } catch {
     return undefined;
   }
@@ -133,7 +141,7 @@ export async function hubFetch(input: string, init?: HubFetchInit): Promise<Resp
   const { background, ...fetchInit } = init ?? {};
   const read = (fetchInit.method ?? 'GET').toUpperCase() === 'GET';
   if (read && !reachable) {
-    const kept = await keptCopy(input);
+    const kept = await keptCopy(input, fetchInit.headers);
     if (kept) return kept;
   }
   const lost = new AbortController();
@@ -147,7 +155,7 @@ export async function hubFetch(input: string, init?: HubFetchInit): Promise<Resp
   } catch (e) {
     if (fetchInit.signal?.aborted) throw e;
     if (lost.signal.aborted) {
-      const kept = await keptCopy(input);
+      const kept = await keptCopy(input, fetchInit.headers);
       if (kept) return kept;
       throw new TypeError('Хаб недоступен');
     }

@@ -311,6 +311,13 @@ export function dropLocalAudio(local: LocalAudioSource): Promise<void> {
   return dropWaveAudio(local.key);
 }
 
+/** Use compact `q=mobile` (~160 kbps Opus / AAC) for live network streaming on phones and constrained cellular links. */
+export function shouldUseMobileStream(): boolean {
+  if (!isDesktop()) return true;
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  return Boolean(conn?.saveData || (conn?.effectiveType && /(?:slow-2g|2g|3g)/i.test(conn.effectiveType)));
+}
+
 export function sourceOf(track: ListenTrack, context: string) {
   const online = hubReachable();
   const expectedAudio = online && !track.file?.uid ? track.verified_audio_ref : null;
@@ -319,6 +326,7 @@ export function sourceOf(track: ListenTrack, context: string) {
   const deviceRef = online ? undefined : onDeviceRef(track);
   const ref = reserve ? track.ref : deviceRef ?? playbackRef(track);
   const recording = expectedAudio ? `&audio_ref=${encodeURIComponent(expectedAudio)}` : '';
+  const mobileQuality = shouldUseMobileStream() ? '&q=mobile' : '';
   // All local audio (wave reserve, pinned offline lists, recently heard) lives in OPFS and plays via blob: URLs.
   let localFile: LocalAudioSource | null = null;
   if (reserve) {
@@ -326,14 +334,23 @@ export function sourceOf(track: ListenTrack, context: string) {
   } else if (keptPlays(track)) {
     const key = keptRef(track);
     localFile = { kind: 'kept', key, blobId: audioBlobId('audio', key), url: keptAudioUrl(key) };
-  } else if (heardPlays(ref, track.file, track.verified_audio_ref)) {
-    localFile = { kind: 'heard', key: ref, blobId: audioBlobId('heard', ref), url: heardAudioUrl(ref) };
+  } else {
+    const hKey = heardRef(ref, track.library_track_id) ?? heardRef(track.ref, track.library_track_id);
+    if (hKey && heardPlays(hKey, track.file, track.verified_audio_ref)) {
+      localFile = { kind: 'heard', key: hKey, blobId: audioBlobId('heard', hKey), url: heardAudioUrl(hKey) };
+    }
   }
-  const network = listenStreamUrl(ref) + recording;
+  const network = listenStreamUrl(ref) + recording + mobileQuality;
   const url = localFile?.url ?? network;
-  const info = reserve?.info ?? (deviceRef ? keptInfo(deviceRef) ?? heardInfo(deviceRef) : null);
-  const onDeviceNow = online ? onDeviceRef(track) : undefined;
-  const kept = onDeviceNow ? keptInfo(onDeviceNow) ?? heardInfo(onDeviceNow) : null;
+  const localInfo = localFile
+    ? localFile.kind === 'kept'
+      ? keptInfo(localFile.key)
+      : localFile.kind === 'heard'
+        ? heardInfo(localFile.key)
+        : reserve?.info ?? null
+    : null;
+  const info = reserve?.info ?? (deviceRef ? localInfo : null);
+  const kept = online ? localInfo : null;
   return { ref, url, info, reserve, kept, localFile, network };
 }
 

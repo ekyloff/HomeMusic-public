@@ -107,6 +107,14 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function apiCacheKey(req, url) {
+  const acct = req.headers.get('x-homemusic-account');
+  if (!acct) return req.url;
+  const scoped = new URL(url.href);
+  scoped.searchParams.set('__hm_acct', acct);
+  return scoped.href;
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
@@ -125,7 +133,7 @@ self.addEventListener('fetch', (event) => {
       return;
     }
     if (KEPT.some((x) => url.pathname.startsWith(x)) && !NOT_KEPT.some((x) => url.pathname.startsWith(x)))
-      networkFirst(event, API, req.url, (res) => (res.headers.get('content-type') || '').includes('json'), SLOW_NETWORK_MS);
+      networkFirst(event, API, apiCacheKey(req, url), (res) => (res.headers.get('content-type') || '').includes('json'), SLOW_NETWORK_MS);
     return;
   }
   if (url.pathname === '/healthz') return;

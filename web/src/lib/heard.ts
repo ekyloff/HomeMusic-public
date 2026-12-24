@@ -1,44 +1,71 @@
-import type { DBSchema } from 'idb';
 import { useSyncExternalStore } from 'react';
 import { api, listenStreamUrl } from '../api/client';
 import type { ListenOut } from '../api/types';
 import { cachedAudioBlob, clearAudioBlobs, openAudioBlob, releaseAudioBlob } from './audioBlobs';
-import { readFile, removeFile, removeFolder, roomRanOut, writeFile } from './deviceFiles';
+import { readFile, registerCoverAlias, removeFile, removeFolder, roomRanOut, writeFile } from './deviceFiles';
 import { cantPlayType } from './formats';
-import { createCachedDb } from './idb';
+import {
+  heardDb,
+  heardToListenTrack,
+  saveHeardCover,
+  saveHeardLyrics,
+  toHeardMeta,
+  wireHeardDeviceLyrics,
+  type HeardTrack,
+  type HeardTrackMeta,
+} from './heardStore';
+import type { ListenTrack } from './listenTrack';
 import { fileReplaced as keptFileReplaced, isKeptRef, offlineSupported } from './offline';
-import { hubReachable } from './reach';
+import { hubFetch, hubReachable } from './reach';
 import type { LikeTarget } from './stars';
 
-/** «Кеш прослушанного»: recently played tracks kept in OPFS (`heard/`) so replaying them starts immediately
- * and works offline, separate from pinned offline lists (`lib/offline.ts`). Evicts oldest non-favorite tracks first
- * once the user's configured storage limit is reached. */
+export type { HeardTrackMeta };
 
-const DB = 'homemusic-heard';
+/** «Кеш прослушанного»: two-stage local OPFS audio cache (`heard/`).
+ *
+ * 1. Hot lookahead (`committed: false`): pre-buffers the next 1–2 upcoming queue tracks in compact `q=mobile` Opus/AAC
+ *    so entering an elevator/subway or hitting a cell drop never interrupts transitions. Early-skipped uncommitted
+ *    tracks enter a 5-minute grace window (`pendingDeleteAt`) so accidental skips can be undone via ⏮, and are deleted
+ *    from OPFS once the 5 minutes expire.
+ * 2. Permanent commit (`committed: true`): once a track is listened to >= 70% of real time (or finished / ♥ liked), it
+ *    is promoted in-place (or graduated directly from `wave/` reserve with zero network bytes) along with its cover
+ *    and lazy-loaded IndexedDB lyrics. Casual skips never delete already-committed tracks. */
+
 const LEGACY_CACHE = 'hm-heard-v1';
 const LIMIT_KEY = 'hm-heard-limit-gb';
 export const HEARD_LIMITS_GB = [0, 1, 2, 5, 10, 20, 50] as const;
 const DEFAULT_GB = 5;
-const WAIT_MS = 5000; // let playback start first before writing the local copy
+const WAIT_MS = 4000;
+export const HEARD_COMMIT_SHARE = 0.7;
+export const HEARD_COMMIT_MAX_MS = 180_000;
+export const SKIP_GRACE_MS = 5 * 60_000;
+const MAX_UNCOMMITTED = 8;
 
-interface HeardTrack {
-  ref: string; // playback ref (`lib:<id>` for library tracks)
-  alias: string; // row's ref
-  info: ListenOut;
+interface QueueItem {
+  ref: string;
+  alias: string;
   like: LikeTarget;
   songId: string | null;
-  size: number;
-  type?: string;
-  at: number; // last heard timestamp
+  uid: string | null;
+  committed: boolean;
+  track?: HeardTrackMeta;
 }
+
+const isCommitted = (h: HeardTrack): boolean => h.committed !== false;
 
 const index = new Map<string, HeardTrack>();
 const byAlias = new Map<string, string>();
-const queue: { ref: string; alias: string; like: LikeTarget; songId: string | null; uid: string | null }[] = [];
+const queue: QueueItem[] = [];
+const protectedLookahead = new Set<string>();
 let running = false;
 let activeFetch: AbortController | null = null;
+let activeRef: string | null = null;
+let activeCommitted = false;
+let activeTrackMeta: HeardTrackMeta | undefined;
 let pausedUntil = 0;
 let resumeTimer: number | undefined;
+let skipSweepTimer: number | undefined;
+let liveBufferingCheck: (() => boolean) | null = null;
 let version = 0;
 let ready: Promise<void> | null = null;
 const subs = new Set<() => void>();
@@ -51,27 +78,68 @@ const subscribe = (cb: () => void) => {
   return () => void subs.delete(cb);
 };
 
-interface HeardSchema extends DBSchema {
-  tracks: { key: string; value: HeardTrack };
+export function setHeardBufferingProbe(probe: (() => boolean) | null) {
+  liveBufferingCheck = probe;
 }
-
-const heardDb = createCachedDb<HeardSchema>(DB, 1, (db) => {
-  db.createObjectStore('tracks', { keyPath: 'ref' });
-});
 
 function put(h: HeardTrack) {
   index.set(h.ref, h);
   byAlias.set(h.alias, h.ref);
+  if (h.track) registerCoverAlias(h.track.cover_url, h.track.cover_small_url);
 }
 
-/** Verify IndexedDB entries against OPFS `'heard'` files and purge legacy Cache Storage bucket once. */
+wireHeardDeviceLyrics(
+  () => initHeard(),
+  (ref) => (index.has(ref) ? ref : byAlias.get(ref)),
+);
+
+const cacheCover = (h: HeardTrack) => saveHeardCover(h, (r) => index.get(r), put);
+const cacheLyrics = (h: HeardTrack) => saveHeardLyrics(h, (r) => index.has(r));
+
+// --- 5-minute grace timer for early-skipped uncommitted tracks -----------------------------------------------
+
+function scheduleSkipSweep() {
+  if (skipSweepTimer !== undefined || typeof window === 'undefined') return;
+  let earliest = Infinity;
+  for (const h of index.values()) {
+    if (!isCommitted(h) && h.pendingDeleteAt != null && h.pendingDeleteAt < earliest) {
+      earliest = h.pendingDeleteAt;
+    }
+  }
+  if (!Number.isFinite(earliest)) return;
+  const delay = Math.max(50, earliest - Date.now());
+  skipSweepTimer = window.setTimeout(() => {
+    skipSweepTimer = undefined;
+    void sweepExpiredHeardSkips();
+  }, delay);
+}
+
+export async function sweepExpiredHeardSkips(now = Date.now()): Promise<number> {
+  if (skipSweepTimer !== undefined && typeof window !== 'undefined') {
+    window.clearTimeout(skipSweepTimer);
+    skipSweepTimer = undefined;
+  }
+  const expired = Array.from(index.values()).filter(
+    (h) => !isCommitted(h) && h.pendingDeleteAt != null && h.pendingDeleteAt <= now,
+  );
+  for (const h of expired) await drop(h.ref);
+  if (expired.length) emit();
+  scheduleSkipSweep();
+  return expired.length;
+}
+
 async function reconcileHeard() {
   if (typeof caches !== 'undefined') {
     await caches.delete(LEGACY_CACHE).catch((e) => console.debug('heard: legacy cache delete failed', e));
   }
-  const all = [...index.values()];
+  await sweepExpiredHeardSkips();
+  const all = Array.from(index.values());
   const gone: string[] = [];
   for (const h of all) {
+    if (isKeptRef(h.ref) || isKeptRef(h.alias)) {
+      gone.push(h.ref);
+      continue;
+    }
     try {
       const file = await readFile('heard', h.ref);
       if (!file || file.size !== h.size || cantPlayType(h.type)) gone.push(h.ref);
@@ -84,7 +152,6 @@ async function reconcileHeard() {
   emit();
 }
 
-/** Reads what was kept (once). */
 export function initHeard(): Promise<void> {
   if (!offlineSupported()) return Promise.resolve();
   ready ??= (async () => {
@@ -94,18 +161,28 @@ export function initHeard(): Promise<void> {
       console.warn('heard: what was kept could not be read', e);
     }
     emit();
+    scheduleSkipSweep();
     void reconcileHeard().catch((e) => console.debug('heard reconcile failed', e));
   })();
   return ready;
 }
 
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && ready) void sweepExpiredHeardSkips();
+  });
+}
+
 function heardLimit(): number {
   try {
-    const v = Number(localStorage.getItem(LIMIT_KEY));
-    if (localStorage.getItem(LIMIT_KEY) !== null && Number.isFinite(v) && v >= 0) return v * 2 ** 30;
+    const raw = localStorage.getItem(LIMIT_KEY);
+    const v = Number(raw);
+    if (raw !== null && Number.isFinite(v) && v >= 0) return v * 2 ** 30;
   } catch { /* storage unavailable */ }
   return DEFAULT_GB * 2 ** 30;
 }
+
+export const heardCacheEnabled = (): boolean => offlineSupported() && heardLimit() > 0;
 
 export function setHeardLimit(gb: number) {
   try { localStorage.setItem(LIMIT_KEY, String(gb)); } catch { /* storage unavailable */ }
@@ -115,22 +192,26 @@ export function setHeardLimit(gb: number) {
 
 const uidOf = (file: { uid?: string | null } | null | undefined) => file?.uid ?? null;
 
-/** The copy is the track's file (a track that does not say its file is taken to be the same), or the Hub cannot be
- * reached (the old file is better than none). */
+function resolveCanonical(ref: string, libraryId?: number | null): HeardTrack | undefined {
+  const direct = index.get(ref);
+  if (direct) return direct;
+  const aliased = byAlias.get(ref);
+  if (aliased && index.has(aliased)) return index.get(aliased);
+  if (libraryId != null) return index.get(`lib:${libraryId}`);
+  return undefined;
+}
+
 export function heardPlays(ref: string, file?: { uid?: string | null } | null, audioRef?: string | null): boolean {
   const h = index.get(ref);
   if (!h || cantPlayType(h.type)) return false;
+  if (!isCommitted(h) && h.pendingDeleteAt != null && h.pendingDeleteAt <= Date.now()) return false;
   const uid = uidOf(file);
   return !hubReachable() || (uid ? (!h.info.file_uid || h.info.file_uid === uid) : !audioRef || h.info.audio_ref === audioRef);
 }
 
-/** What the Hub said of the file when it was kept: the player shows it when the Hub cannot be asked. */
 export const heardInfo = (ref: string): ListenOut | null => index.get(ref)?.info ?? null;
-
-/** Synchronous lookup of an already-opened heard audio `blob:` URL. */
 export const heardAudioUrl = (ref: string): string | undefined => cachedAudioBlob('heard', ref);
 
-/** Open a heard track's OPFS file on demand as a `blob:` URL. */
 export async function openHeard(ref: string): Promise<string | null> {
   const h = index.get(ref);
   if (!h) return null;
@@ -145,44 +226,195 @@ export async function openHeard(ref: string): Promise<string | null> {
   return null;
 }
 
-/** Drop a corrupt or unplayable heard copy. */
 export async function dropHeard(ref: string): Promise<void> {
   await drop(ref);
   emit();
 }
 
-/** A track is played (or is next): touched if it is kept, else fetched — once it has had its moment to start. */
-export function noteHeard(ref: string, alias: string, like: LikeTarget, songId: string | null, file?: { uid?: string | null } | null,
-  audioRef?: string | null, now = false) {
+function likeTargetOf(t: ListenTrack, ref: string): { like: LikeTarget; songId: string | null } {
+  const id = t.library_track_id ?? (ref.startsWith('lib:') ? Number(ref.slice(4)) || null : null);
+  return {
+    like: { targetType: 'track', trackId: id, songId: t.nd_song_id, ref: t.ref },
+    songId: id != null ? String(id) : null,
+  };
+}
+
+export function meetsHeardCommitThreshold(listenedMs: number, durationSec: number): boolean {
+  if (!Number.isFinite(listenedMs) || listenedMs <= 0) return false;
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return listenedMs >= 30_000;
+  const targetMs = Math.min(HEARD_COMMIT_MAX_MS, durationSec * 1000 * HEARD_COMMIT_SHARE);
+  return listenedMs >= targetMs;
+}
+
+export function cancelEarlySkipHeard(ref: string, libraryId?: number | null) {
+  const h = resolveCanonical(ref, libraryId);
+  if (!h || h.pendingDeleteAt == null) return;
+  const next = { ...h, pendingDeleteAt: null, at: Date.now() };
+  put(next);
+  void heardDb.run((db) => db.put('tracks', next)).catch((e) => console.debug('heard: cancel skip write failed', e));
+  emit();
+}
+
+export function scheduleEarlySkipHeard(ref: string, libraryId?: number | null, delayMs = SKIP_GRACE_MS) {
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (!queue[i].committed && (queue[i].ref === ref || queue[i].alias === ref)) {
+      queue.splice(i, 1);
+    }
+  }
+  if (activeRef === ref && activeFetch && !activeCommitted) {
+    const inFlightCommitted = queue.some((q) => q.ref === ref && q.committed);
+    if (!inFlightCommitted) activeFetch.abort();
+  }
+  const h = resolveCanonical(ref, libraryId);
+  if (!h || isCommitted(h)) return;
+  const next: HeardTrack = { ...h, pendingDeleteAt: Date.now() + Math.max(0, delayMs) };
+  put(next);
+  void heardDb.run((db) => db.put('tracks', next)).catch((e) => console.debug('heard: skip mark write failed', e));
+  emit();
+  scheduleSkipSweep();
+}
+
+export async function dropDislikedHeard(target: { ref?: string | null; track_id?: number | null; nd_song_id?: string | null }) {
+  await initHeard();
+  const hits = Array.from(index.values()).filter((h) =>
+    (!!target.ref && (h.ref === target.ref || h.alias === target.ref))
+    || (target.track_id != null && (h.ref === `lib:${target.track_id}` || h.info.track_id === target.track_id))
+    || (!!target.nd_song_id && (h.info.nd_song_id === target.nd_song_id || h.track?.nd_song_id === target.nd_song_id)),
+  );
+  for (const h of hits) await drop(h.ref);
+  if (hits.length) emit();
+}
+
+export function prefetchHeardAhead(upcoming: readonly { track: ListenTrack; ref: string }[]) {
+  if (!offlineSupported() || heardLimit() === 0) return;
+  void initHeard().then(() => {
+    protectedLookahead.clear();
+    for (const { ref } of upcoming) protectedLookahead.add(ref);
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (!queue[i].committed && !protectedLookahead.has(queue[i].ref)) {
+        queue.splice(i, 1);
+      }
+    }
+    for (const { track, ref } of upcoming) {
+      if (ref.startsWith('upload:') || ref.startsWith('up:')) continue;
+      if (isKeptRef(ref) || isKeptRef(track.ref)) continue;
+      const existing = index.get(ref);
+      if (existing && heardPlays(ref, track.file, track.verified_audio_ref)) {
+        if (existing.pendingDeleteAt != null) cancelEarlySkipHeard(ref, track.library_track_id);
+        continue;
+      }
+      if (queue.some((q) => q.ref === ref) || activeRef === ref) continue;
+      const { like, songId } = likeTargetOf(track, ref);
+      queue.push({ ref, alias: track.ref, like, songId, uid: uidOf(track.file), committed: false, track: toHeardMeta(track) });
+    }
+    if (queue.length) scheduleResume(WAIT_MS);
+  });
+}
+
+export async function commitHeardTrack(
+  track: ListenTrack,
+  ref: string,
+  opts: {
+    info?: ListenOut | null;
+    waveCopy?: { blob: Blob; type?: string; info: ListenOut } | null;
+  } = {},
+): Promise<boolean> {
+  if (!offlineSupported() || ref.startsWith('upload:') || ref.startsWith('up:') || heardLimit() === 0) return false;
+  await initHeard();
+  if (isKeptRef(ref) || isKeptRef(track.ref)) return true;
+  const { like, songId } = likeTargetOf(track, ref);
+  const meta = toHeardMeta(track);
+
+  if (opts.waveCopy && opts.waveCopy.blob.size > 0) {
+    const { blob, type = 'audio/ogg', info } = opts.waveCopy;
+    await writeFile('heard', ref, blob);
+    releaseAudioBlob('heard', ref);
+    const h: HeardTrack = {
+      ref, alias: track.ref, info, like, songId, size: blob.size, type,
+      at: Date.now(), committed: true, pendingDeleteAt: null, track: meta,
+    };
+    await heardDb.run((db) => db.put('tracks', h));
+    const before = byAlias.get(track.ref);
+    put(h);
+    if (before && before !== ref) await drop(before);
+    emit();
+    void cacheCover(h);
+    void cacheLyrics(h);
+    await evict(ref);
+    return index.has(ref);
+  }
+
+  const existing = index.get(ref);
+  if (existing && heardPlays(ref, track.file, track.verified_audio_ref)) {
+    const next: HeardTrack = {
+      ...existing,
+      alias: track.ref,
+      info: opts.info ? { ...existing.info, ...opts.info } : existing.info,
+      like,
+      songId: songId ?? existing.songId,
+      at: Date.now(),
+      committed: true,
+      pendingDeleteAt: null,
+      track: meta,
+    };
+    put(next);
+    await heardDb.run((db) => db.put('tracks', next));
+    emit();
+    void cacheCover(next);
+    void cacheLyrics(next);
+    return true;
+  }
+
+  if (activeRef === ref) {
+    activeCommitted = true;
+    activeTrackMeta = meta;
+    return true;
+  }
+  const queued = queue.find((q) => q.ref === ref);
+  if (queued) {
+    queued.committed = true;
+    queued.track = meta;
+  } else {
+    queue.unshift({ ref, alias: track.ref, like, songId, uid: uidOf(track.file), committed: true, track: meta });
+  }
+  void pump();
+  return true;
+}
+
+export function noteHeard(
+  ref: string,
+  alias: string,
+  like: LikeTarget,
+  songId: string | null,
+  file?: { uid?: string | null } | null,
+  audioRef?: string | null,
+  now = false,
+) {
   if (!offlineSupported() || ref.startsWith('upload:') || heardLimit() === 0) return;
   void initHeard().then(() => {
     const h = index.get(ref);
     if (h && heardPlays(ref, file, audioRef)) {
-      const next = { ...h, at: Date.now(), like, songId: songId ?? h.songId };
+      const next: HeardTrack = { ...h, at: Date.now(), pendingDeleteAt: null, like, songId: songId ?? h.songId };
       put(next);
       void heardDb.run((db) => db.put('tracks', next)).catch((e) => console.debug('heard store write failed', e));
       return;
     }
-    if (isKeptRef(ref) || isKeptRef(alias) || queue.some((q) => q.ref === ref)) return;
-    const item = { ref, alias, like, songId, uid: uidOf(file) };
-    window.setTimeout(() => {
-      queue.push(item);
-      void pump();
-    }, now ? 0 : WAIT_MS);
+    if (!now || isKeptRef(ref) || isKeptRef(alias) || queue.some((q) => q.ref === ref)) return;
+    queue.push({ ref, alias, like, songId, uid: uidOf(file), committed: false });
+    scheduleResume(WAIT_MS);
   });
 }
 
-function scheduleResume() {
-  if (resumeTimer !== undefined || !queue.length) return;
-  const delay = Math.max(0, pausedUntil - Date.now());
+function scheduleResume(minDelayMs = 0) {
+  if (resumeTimer !== undefined || !queue.length || typeof window === 'undefined') return;
+  const delay = Math.max(minDelayMs, pausedUntil - Date.now());
   resumeTimer = window.setTimeout(() => {
     resumeTimer = undefined;
     void pump();
   }, delay);
 }
 
-/** Abort any active background heard-cache download and hold off briefly so live playback/shuffle gets the link. */
-export function pauseHeard(ms = 15_000) {
+export function pauseHeard(ms = 12_000) {
   pausedUntil = Math.max(pausedUntil, Date.now() + ms);
   activeFetch?.abort();
   if (resumeTimer !== undefined) {
@@ -194,26 +426,35 @@ export function pauseHeard(ms = 15_000) {
 
 async function pump() {
   if (running) return;
-  if (Date.now() < pausedUntil) {
-    scheduleResume();
+  if (Date.now() < pausedUntil || liveBufferingCheck?.()) {
+    scheduleResume(liveBufferingCheck?.() ? 2500 : 0);
     return;
   }
   running = true;
   try {
     while (queue.length && hubReachable()) {
-      if (Date.now() < pausedUntil) {
-        scheduleResume();
+      if (Date.now() < pausedUntil || liveBufferingCheck?.()) {
+        scheduleResume(liveBufferingCheck?.() ? 2500 : 0);
         break;
       }
-      const q = queue.shift();
+      const commitIdx = queue.findIndex((item) => item.committed);
+      const [q] = queue.splice(commitIdx >= 0 ? commitIdx : 0, 1);
       if (!q) break;
+      if (isKeptRef(q.ref) || isKeptRef(q.alias)) continue;
       const ctl = new AbortController();
       activeFetch = ctl;
+      activeRef = q.ref;
+      activeCommitted = q.committed;
+      activeTrackMeta = q.track;
       try {
-        await fetchOne(q.ref, q.alias, q.like, q.songId, ctl.signal);
+        await fetchOne(q, ctl.signal);
       } catch (e) {
         if (ctl.signal.aborted && Date.now() < pausedUntil) {
-          if (!queue.some((item) => item.ref === q.ref)) queue.unshift(q);
+          const merged = { ...q, committed: q.committed || activeCommitted, track: activeTrackMeta ?? q.track };
+          if ((merged.committed || protectedLookahead.has(merged.ref)) && !queue.some((item) => item.ref === merged.ref)) {
+            if (merged.committed) queue.unshift(merged);
+            else queue.push(merged);
+          }
           scheduleResume();
           break;
         }
@@ -223,7 +464,12 @@ async function pump() {
         }
         console.info('heard: not kept', q.ref, e);
       } finally {
-        if (activeFetch === ctl) activeFetch = null;
+        if (activeFetch === ctl) {
+          activeFetch = null;
+          activeRef = null;
+          activeCommitted = false;
+          activeTrackMeta = undefined;
+        }
       }
     }
   } finally {
@@ -231,36 +477,74 @@ async function pump() {
   }
 }
 
-async function fetchOne(ref: string, alias: string, like: LikeTarget, songId: string | null, signal: AbortSignal) {
-  const info = await api.listen(ref, signal, undefined, true);
-  // `X-HomeMusic-Prefetch`: no listen of its own (the Hub counts a stream as one)
-  const res = await fetch(listenStreamUrl(ref), { signal, credentials: 'include', headers: { 'X-HomeMusic-Prefetch': '1' } });
+async function fetchOne(q: QueueItem, signal: AbortSignal) {
+  const info = await api.listen(q.ref, signal, undefined, true);
+  const res = await hubFetch(`${listenStreamUrl(q.ref)}&q=mobile`, {
+    signal,
+    background: true,
+    credentials: 'include',
+    headers: { 'X-HomeMusic-Prefetch': '1' },
+  });
   if (!res.ok) throw new Error(`сервер ответил ${res.status}`);
   const blob = await res.blob();
+  signal.throwIfAborted();
   if (!blob.size) throw new Error('пустой файл');
   const type = res.headers.get('content-type') || 'audio/mpeg';
   const audioRef = res.headers.get('x-homemusic-audio-ref');
-  await writeFile('heard', ref, blob);
-  releaseAudioBlob('heard', ref);
-  const h: HeardTrack = { ref, alias, info: { ...info, audio_ref: audioRef }, like, songId, size: blob.size, type, at: Date.now() };
+  await writeFile('heard', q.ref, blob);
+  if (signal.aborted) {
+    await removeFile('heard', q.ref).catch((e) => console.debug('heard: abort cleanup failed', e));
+    signal.throwIfAborted();
+  }
+  releaseAudioBlob('heard', q.ref);
+  const existing = index.get(q.ref);
+  const promotedWhileInFlight = q.committed || activeCommitted || (existing ? isCommitted(existing) : false);
+  const h: HeardTrack = {
+    ref: q.ref,
+    alias: q.alias,
+    info: { ...info, audio_ref: audioRef },
+    like: q.like,
+    songId: q.songId,
+    size: blob.size,
+    type,
+    at: Date.now(),
+    committed: promotedWhileInFlight,
+    pendingDeleteAt: null,
+    track: activeTrackMeta ?? q.track,
+  };
   await heardDb.run((db) => db.put('tracks', h));
-  // the same track kept under another address (heard from the catalog, now the library's): one copy of it is enough
-  const before = byAlias.get(alias);
+  const before = byAlias.get(q.alias);
   put(h);
-  if (before && before !== ref) await drop(before);
+  if (before && before !== q.ref) await drop(before);
   void navigator.storage?.persist?.().catch((e) => console.debug('storage persist failed', e));
   emit();
-  await evict();
+  void cacheCover(h);
+  if (h.committed) void cacheLyrics(h);
+  await evict(promotedWhileInFlight ? q.ref : undefined);
 }
 
-/** Past the limit: the longest unheard go, the ones neither liked nor in a playlist first. */
-async function evict() {
+async function evict(protectRef?: string) {
+  for (const h of Array.from(index.values())) {
+    if (isKeptRef(h.ref) || isKeptRef(h.alias)) await drop(h.ref);
+  }
+  const uncommitted = Array.from(index.values())
+    .filter((h) => !isCommitted(h) && !protectedLookahead.has(h.ref) && h.ref !== protectRef)
+    .sort((a, b) => a.at - b.at);
+  while (uncommitted.length > MAX_UNCOMMITTED) {
+    const victim = uncommitted.shift();
+    if (victim) await drop(victim.ref);
+  }
   const limit = heardLimit();
-  let total = [...index.values()].reduce((n, h) => n + h.size, 0);
+  let total = Array.from(index.values()).reduce((n, h) => n + h.size, 0);
   if (total <= limit) return;
   const [{ isLiked }, { inPlaylists }] = await Promise.all([import('./stars'), import('./inPlaylists')]);
-  const valued = (h: HeardTrack) => isLiked(h.like) || inPlaylists(h.songId) || isKeptRef(h.alias);
-  const order = [...index.values()].sort((a, b) => Number(valued(a)) - Number(valued(b)) || a.at - b.at);
+  const tier = (h: HeardTrack): number => {
+    if (!isCommitted(h)) return protectedLookahead.has(h.ref) ? 1 : 0;
+    return isLiked(h.like) || inPlaylists(h.songId) || isKeptRef(h.alias) ? 3 : 2;
+  };
+  const order = Array.from(index.values())
+    .filter((h) => h.ref !== protectRef)
+    .sort((a, b) => tier(a) - tier(b) || a.at - b.at);
   for (const h of order) {
     if (total <= limit) break;
     await drop(h.ref);
@@ -277,22 +561,22 @@ async function drop(ref: string) {
   releaseAudioBlob('heard', ref);
   try {
     await removeFile('heard', ref);
-    await heardDb.run((db) => db.delete('tracks', ref));
+    await heardDb.run(async (db) => {
+      await db.delete('tracks', ref);
+      await db.delete('lyrics', ref);
+    });
   } catch (e) {
     console.debug('heard: drop failed', ref, e);
   }
 }
 
-/** The file of a track was put another in its place: its copy here goes (the next listen fetches the new one). */
 function heardFileReplaced(track: { ref?: string | null; library_track_id?: number | null }) {
-  const refs = [...index.values()].filter((h) => h.ref === track.ref || h.alias === track.ref
+  const refs = Array.from(index.values()).filter((h) => h.ref === track.ref || h.alias === track.ref
     || (track.library_track_id != null && h.ref === `lib:${track.library_track_id}`)).map((h) => h.ref);
   if (!refs.length) return;
   void Promise.all(refs.map(drop)).then(emit);
 }
 
-/** The file of a track was put another in its place here (`FindFile`, «Качество звука»): what the device has of it,
- * kept or heard, is fetched anew. */
 export function fileReplaced(track: { ref?: string | null; library_track_id?: number | null }) {
   keptFileReplaced(track);
   heardFileReplaced(track);
@@ -304,14 +588,25 @@ export async function clearHeard() {
     window.clearTimeout(resumeTimer);
     resumeTimer = undefined;
   }
+  if (skipSweepTimer !== undefined) {
+    window.clearTimeout(skipSweepTimer);
+    skipSweepTimer = undefined;
+  }
   activeFetch?.abort();
   activeFetch = null;
+  activeRef = null;
+  activeCommitted = false;
+  activeTrackMeta = undefined;
   index.clear();
   byAlias.clear();
   queue.length = 0;
+  protectedLookahead.clear();
   clearAudioBlobs('heard');
   try {
-    await heardDb.run((db) => db.clear('tracks'));
+    await heardDb.run(async (db) => {
+      await db.clear('tracks');
+      await db.clear('lyrics');
+    });
     await removeFolder('heard');
     if (typeof caches !== 'undefined') await caches.delete(LEGACY_CACHE);
   } catch (e) {
@@ -320,11 +615,35 @@ export async function clearHeard() {
   emit();
 }
 
-/** The track (by the ref a row has, or the library's id) is on the device from listening. */
 export function heardRef(ref: string, libraryId?: number | null): string | undefined {
-  if (index.has(ref)) return ref;
-  const lib = libraryId == null ? undefined : `lib:${libraryId}`;
-  return byAlias.get(ref) ?? (lib && index.has(lib) ? lib : undefined);
+  const h = resolveCanonical(ref, libraryId);
+  if (!h || cantPlayType(h.type)) return undefined;
+  if (!isCommitted(h) && h.pendingDeleteAt != null && h.pendingDeleteAt <= Date.now()) return undefined;
+  return h.ref;
+}
+
+export function isCommittedHeard(ref: string, libraryId?: number | null): boolean {
+  const h = resolveCanonical(ref, libraryId);
+  return !!h && isCommitted(h) && !cantPlayType(h.type);
+}
+
+export function heardPlayableTracks(): ListenTrack[] {
+  const now = Date.now();
+  return Array.from(index.values())
+    .filter((h) => !cantPlayType(h.type) && h.pendingDeleteAt == null && (isCommitted(h) || h.at <= now))
+    .sort((a, b) => Number(isCommitted(b)) - Number(isCommitted(a)) || b.at - a.at)
+    .map(heardToListenTrack);
+}
+
+export function heardExcludedRefs(): string[] {
+  const out = new Set<string>();
+  for (const h of index.values()) {
+    if (!isCommitted(h)) continue;
+    out.add(h.ref);
+    if (h.alias) out.add(h.alias);
+    if (h.info.nd_song_id) out.add(`nd:${h.info.nd_song_id}`);
+  }
+  return Array.from(out);
 }
 
 const isHeard = (ref: string, libraryId?: number | null): boolean => heardRef(ref, libraryId) !== undefined;
@@ -334,7 +653,13 @@ export function useHeard(ref: string, libraryId?: number | null): boolean {
   return isHeard(ref, libraryId);
 }
 
-export function useHeardUsage(): { count: number; bytes: number; limit: number } {
+export function useHeardUsage(): { count: number; committedCount: number; bytes: number; limit: number } {
   useSyncExternalStore(subscribe, () => version, () => 0);
-  return { count: index.size, bytes: [...index.values()].reduce((n, h) => n + h.size, 0), limit: heardLimit() };
+  const all = Array.from(index.values()).filter((h) => h.pendingDeleteAt == null);
+  return {
+    count: all.length,
+    committedCount: all.filter(isCommitted).length,
+    bytes: Array.from(index.values()).reduce((n, h) => n + h.size, 0),
+    limit: heardLimit(),
+  };
 }

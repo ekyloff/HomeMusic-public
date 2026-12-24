@@ -359,6 +359,54 @@ async def test_offline_reserve_reads_the_personal_wave_without_consuming_it(env,
         assert await wave_picking.reserve(s, other, 10, set(), sid) == []
 
 
+async def test_offline_reserve_bootstraps_cold_pool_and_scales_past_session_pool(env, monkeypatch) -> None:
+    from app.db import session_scope
+    from app.models.mixes import WaveSession
+
+    c, me = env["client"], env["admin"]
+    await history(me)
+    batches = [
+        [tr(6000 + i, f"Холодный {i}") for i in range(25)],
+        [tr(6100 + i, f"ДоборA {i}") for i in range(40)],
+        [tr(6200 + i, f"ДоборB {i}") for i in range(40)],
+    ]
+    call_idx = {"n": 0}
+
+    def gens(p, seed, seed_artist, seeds):
+        idx = min(call_idx["n"], len(batches) - 1)
+        call_idx["n"] += 1
+
+        async def g():
+            return list(batches[idx])
+
+        return {"ytm_radio": g}
+
+    monkeypatch.setattr("app.mixes.wave_sources.generators", gens)
+
+    # 1. Cold reserve works without any prior /api/wave/start session.
+    cold = await c.post("/api/wave/reserve", json={"limit": 20, "exclude": [f"dz:{9000 + i}" for i in range(450)]})
+    assert cold.status_code == 200, cold.text
+    cold_refs = [t["ref"] for t in cold.json()]
+    assert len(set(cold_refs)) == 20
+
+    # 2. When an active session's pool is smaller than requested limit (after large exclude), reserve expands in memory
+    #    without mutating the persisted WaveSession state_json.
+    started = (await c.post("/api/wave/start", json={})).json()
+    sid = started["session_id"]
+    async with session_scope() as s:
+        original = (await s.get(WaveSession, sid)).state_json
+    large = await c.post(
+        "/api/wave/reserve",
+        json={"limit": 50, "session_id": sid, "exclude": [f"dz:{6000 + i}" for i in range(20)]},
+    )
+    assert large.status_code == 200, large.text
+    large_refs = [t["ref"] for t in large.json()]
+    assert len(set(large_refs)) == 50
+    async with session_scope() as s:
+        row = await s.get(WaveSession, sid)
+        assert row.state_json == original and row.next_calls == 0
+
+
 async def test_a_wave_hands_out_five_and_learns_from_what_was_played(env, monkeypatch) -> None:
     from app.db import session_scope
     from app.library.owned import quiet

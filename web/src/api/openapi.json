@@ -52982,7 +52982,7 @@
     "properties": {
      "limit": {
       "type": "integer",
-      "maximum": 60.0,
+      "maximum": 100.0,
       "minimum": 1.0,
       "title": "Limit"
      },
@@ -52992,7 +52992,7 @@
        "maxLength": 512
       },
       "type": "array",
-      "maxItems": 200,
+      "maxItems": 1500,
       "title": "Exclude"
      },
      "session_id": {

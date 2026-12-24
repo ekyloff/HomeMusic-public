@@ -283,15 +283,26 @@ export function extendQueue(list: readonly ListenTrack[]) {
   if (s.phase !== 'error' && s.phase !== 'ended') rt.prefetchNext();
 }
 
+/** Update the playing queue's context in-place without interrupting `<audio>` (e.g. `wave:offline` -> `wave:<id>`). */
+export function setPlayingContext(context: string) {
+  const s = getListenState();
+  if (!s.track || s.context === context) return;
+  rt.listContext = context;
+  setState({ context });
+}
+
 /** The tracks after the current one are replaced (the Hub picked «Моя волна» anew, `lib/wave.ts`). A queue that ran
- * out meanwhile plays on. */
+ * out, hit a network error, or stalled resolving an uncached track plays on immediately. */
 export function replaceUpcoming(list: readonly ListenTrack[]) {
   const s = getListenState();
   if (!s.track) return;
-  const ended = s.phase === 'ended';
+  const stalledNetwork = !s.local
+    && (s.phase === 'resolving' || s.phase === 'loading')
+    && (!rt.audio || rt.audio.readyState < HTMLMediaElement.HAVE_CURRENT_DATA);
+  const needsKick = s.phase === 'ended' || s.phase === 'error' || stalledNetwork;
   setState({ queue: [...s.queue.slice(0, s.index + 1), ...list] });
   const cur = getListenState();
-  if (ended && !rt.pendingPlayback && hasNext(cur)) {
+  if (needsKick && !rt.pendingPlayback && hasNext(cur)) {
     because('wave-refill');
     rt.advance(true);
   } else if (cur.phase !== 'error') {

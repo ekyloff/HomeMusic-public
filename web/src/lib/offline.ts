@@ -659,6 +659,21 @@ export function forgetAccount(reason: OfflineAuditReason = 'account_logout') {
 /** A track is kept on the device by some list (whether or not it is the track's file now). */
 export const isKeptRef = (ref: string): boolean => !!keptOf(ref);
 
+/** Playable downloaded tracks currently on this device («Любимое» and pinned playlists), for local offline wave mixing. */
+export const keptPlayableTracks = (): TrackOut[] =>
+  [...tracks.values()].filter((k) => !cantPlayType(k.type)).map((k) => k.track);
+
+/** All canonical keys and catalog refs currently pinned in `audio/`, so offline wave reserve avoids duplicating them. */
+export function keptExcludedRefs(): string[] {
+  const out = new Set<string>();
+  for (const k of tracks.values()) {
+    out.add(k.ref);
+    out.add(k.track.ref);
+    if (k.track.nd_song_id) out.add(`nd:${k.track.nd_song_id}`);
+  }
+  return Array.from(out);
+}
+
 /** What the Hub said of a kept track's file: the player shows it when the Hub cannot be asked. */
 export const keptInfo = (ref: string): ListenOut | null => keptOf(ref)?.info ?? null;
 // --- for the screen -----------------------------------------------------------------------------------------

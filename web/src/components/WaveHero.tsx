@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { api } from '../api/client';
 import type { MixMode, WaveTagFilter } from '../api/types';
+import { useHeardUsage } from '../lib/heard';
 import { toggle, useListen } from '../lib/listen';
+import { useKeptLists } from '../lib/offline';
 import { useHubReachable } from '../lib/reach';
 import { OFFLINE_WAVE, useWaveReserve } from '../lib/offlineWave';
 import { useHubQuery } from '../lib/query';
@@ -10,7 +12,7 @@ import { qk } from '../lib/queryKeys';
 import { Link, navigate } from '../lib/router';
 import { tastePath, useNewcomer } from '../lib/taste';
 import { attempt, toast } from '../lib/ui';
-import { setWaveMode, setWaveTagFilter, startWave, useWave } from '../lib/wave';
+import { hasOfflineWavePool, setWaveMode, setWaveTagFilter, startWave, useWave } from '../lib/wave';
 import { Icon } from './Icon';
 import { Button, Sheet, Spinner, cx, iconButtonClass } from './ui';
 
@@ -48,6 +50,9 @@ export function WaveHero() {
   const newcomer = useNewcomer();
   const online = useHubReachable();
   const reserve = useWaveReserve();
+  const heard = useHeardUsage();
+  const kept = useKeptLists();
+  const canPlayOffline = (reserve.ready > 0 || heard.count > 0 || kept.tracks > 0) && hasOfflineWavePool();
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const settings = useHubQuery({
@@ -56,7 +61,7 @@ export function WaveHero() {
     enabled: online,
     keep: 'mix-settings',
   });
-  const mode: MixMode = (personal && !usingReserve && sessionMode) || settings.data?.mode || 'normal';
+  const mode: MixMode = (personal && sessionMode) || settings.data?.mode || 'normal';
   const activeMode = WAVE_MODES.find((m) => m.value === mode) ?? WAVE_MODES[0];
 
   const busy = starting === '';
@@ -70,7 +75,7 @@ export function WaveHero() {
   const modeNote = !offline && !pick && !busy && mode !== 'normal' ? activeMode.label : '';
   const note = busy ? 'Подбираем треки…'
     : offline && on ? 'Слушаете офлайн'
-    : !online && !reserve.ready ? 'Нет скачанных треков'
+    : !online && !canPlayOffline ? 'Нет скачанных треков'
     : !online ? 'Доступна офлайн'
     : running ? (modeNote ? `Сейчас играет · ${modeNote}` : 'Сейчас играет')
     : on ? (modeNote ? `На паузе · ${modeNote}` : 'На паузе')
@@ -104,7 +109,7 @@ export function WaveHero() {
       <button
           type="button"
           onClick={() => (on ? toggle() : pick ? navigate(tastePath('wave')) : void startWave(null, 'home_card'))}
-          disabled={starting !== null || (!online && !on && !reserve.ready)}
+          disabled={starting !== null || (!online && !on && !canPlayOffline)}
           aria-label={label}
           className="group inline-flex min-h-11 items-center gap-3 rounded-full disabled:opacity-60">
         <span className="grid size-11 place-items-center rounded-full bg-accent text-on-accent transition-[transform,filter] duration-150 group-hover:scale-105 group-hover:brightness-[1.08] group-active:scale-95">

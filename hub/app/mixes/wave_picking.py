@@ -21,10 +21,11 @@ from app.jobs.download_meta import meta_from_catalog, query_from_track
 from app.jobs.queue import enqueue, notify
 from app.library.owned import ACTIVE_STATUSES, find_owned
 from app.mixes import build, candidates, context_seed, embedder, wave_pool, wave_sources, wave_tags
+from app.mixes.core import settings_of
 from app.mixes.taste import EARLY_SKIP_S, Profile, artist_key, artist_keys_of, heard_seconds, skip_weight
-from app.mixes.taste_build import build_profile
+from app.mixes.taste_build import build_cached_profile, cache_prepared_profile
 from app.mixes.taste_math import V2Profile, saturation
-from app.mixes.taste_select import geometry_scores
+from app.mixes.taste_select import geometry_scores, prepare
 from app.mixes.taste_snapshot import Subject, TasteEvent
 from app.mixes.wave_pool import weights
 from app.mixes.wave_state import (
@@ -440,7 +441,8 @@ def _disliked(c: candidates.Cand, p: Profile) -> bool:
 
 async def reserve(s: AsyncSession, user: User, limit: int, exclude: set[str],
                   session_id: str | None = None) -> list[candidates.Cand]:
-    """Preview the personal Wave's saved pool. Downloads leave its queue and history alone."""
+    """Preview the personal Wave's saved pool (or bootstrap/expand one in memory when cold or smaller than `limit`).
+    Downloads leave the persisted `WaveSession` queue and history alone."""
     personal = select(WaveSession).where(
         WaveSession.user_id == user.id,
         or_(WaveSession.seed_json.is_(None), WaveSession.seed_json == JSON.NULL),
@@ -450,17 +452,24 @@ async def reserve(s: AsyncSession, user: User, limit: int, exclude: set[str],
     row = await s.scalar(personal.where(WaveSession.id == session_id)) if session_id else None
     if row is None:
         row = await s.scalar(personal.order_by(WaveSession.updated_at.desc(), WaveSession.id.desc()).limit(1))
-    if row is None or not row.state_json:
-        return []
-    st = State.load(row.state_json)
+    mode = row.mode if row is not None else (await settings_of(s, user.id)).mode
+    profile, prepared = await build_cached_profile(s, user, model="v2")
+    if isinstance(profile, V2Profile) and not prepared:
+        await prepare(profile)
+        cache_prepared_profile(user.id, "v2", profile)
+    base = State.load(row.state_json) if (row is not None and row.state_json and not row.state_json.get("cleared")) else None
+    st = base
+    if st is None or wave_pool.eligible_for_reserve(st, profile, exclude) < limit:
+        st = await wave_pool.top_up_reserve_state(
+            user.id, row.id if row is not None else None, mode, base, profile, exclude, limit,
+        )
     for pool in (st.pool, st.out):
         for ref, cand in list(pool.items()):
             if ref in exclude or not exclude.isdisjoint(_recording_keys(cand)):
                 del pool[ref]
     if not st.pool and not st.out:
         return []
-    profile = await build_profile(s, user, model="v2")
-    return pick(st, profile, row.mode, {}, n=limit, queued=set(st.out))
+    return pick(st, profile, mode, {}, n=limit, queued=set(st.out))
 
 
 async def _enqueue_previews(todo: list[candidates.Cand]) -> None:
